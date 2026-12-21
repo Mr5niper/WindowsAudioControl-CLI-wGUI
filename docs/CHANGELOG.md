@@ -14,6 +14,7 @@
 
 ### Changes
 - **`--prefer-hklm` is now documented for `--learn-fx` only:** It never had an effect on `enhancements --enable/--disable` (registry writes follow the `hives` order in the learned entry). It is no longer passed on there and was removed from those command templates and the help text. It is still accepted so existing scripts do not break.
+- **Dark title bar in Dark theme:** In Dark mode the GUI asks Windows to draw the window title bar dark (`DWMWA_USE_IMMERSIVE_DARK_MODE`, Windows 10 1809+ / 11), for the main window and its dialogs. Light and System keep the standard title bar. Switching themes updates it immediately.
 
 ### Documentation
 - README, Engineering Guide and Vendor Toggles guide updated for the Windows-API write path, the corrected Disable_SysFx key, actual multiple-match messages, `wait` exit codes, and `--prefer-hklm`. Build guide corrected (`py -3.13`, persistent `.\venv`, step numbering).
