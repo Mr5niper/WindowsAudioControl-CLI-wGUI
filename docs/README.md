@@ -5,7 +5,8 @@ A Windows audio control utility with a scriptable CLI and an optional GUI. You c
 
 - **Automate common tasks:** list devices, set default playback/recording endpoints, adjust volume, mute/unmute, toggle “Listen to this device,” and control Enhancements.
 - **Learn vendor toggles:** “Learn Enhancements” and “Learn FX” observe what Windows/drivers change in the registry for a specific device, then store those rules so audioctl can reproduce the same toggle later.
-- **Control individual effects (FX):** once learned, per-effect toggles (e.g., BassBoost, Loudness) can be enabled/disabled on demand, even when the driver does not provide a direct API.
+- **Control individual effects (FX):** once learned, per-effect toggles (e.g., BassBoost, Loudness) can be enabled/disabled on demand.
+- **Changes really apply:** Enhancements, FX and Listen changes are sent through the Windows audio APIs (the same calls the Sound control panel uses), so the audio actually changes and an open Sound control panel window updates while you watch.
 - **Query state safely:** fast, read-only commands return current volume, mute, listen, enhancements, and FX state for scripts, hotkeys, and status UIs.
 - **Use the GUI when convenient:** the GUI provides context-aware right-click actions and guided learn workflows, while still using the CLI underneath as the source of truth.
 
@@ -91,11 +92,11 @@ audioctl
  ├─ enhancements
  │  ├─ Main switch:
  │  │  └─ (--id | --name) [--flow] (--enable | --disable | --learn)
- │  │     [--index] [--regex] [--prefer-hklm] [--vendor-ini PATH]
+ │  │     [--index] [--regex] [--vendor-ini PATH]
  │  │ 
  │  └─ FX operations:
  │     ├─ --list-fx [--json]
- │     ├─ --learn-fx "FX_NAME"
+ │     ├─ --learn-fx "FX_NAME" [--prefer-hklm]
  │     ├─ --enable-fx "FX_NAME" | --disable-fx "FX_NAME"
  │     └─ --delete-fx "FX_NAME"
  │ 
@@ -251,9 +252,12 @@ audioctl set-volume
 ```
 
 Disambiguation behavior:
-- If name selection matches more than one active device and you don’t pass `--index`, the tool returns:
+- If name selection matches more than one active device and you don’t pass `--index`, the tool lists the candidates and exits with code `4`:
   ```
-  ERROR: multiple matches; specify --index
+  Multiple device matches:
+    [Render idx 0] Speakers (Realtek(R) Audio)  id={...}  defaults=console,multimedia
+    [Render idx 1] Speakers (USB DAC)  id={...}  defaults=communications
+  Use --index to disambiguate.
   ```
   Rerun the command with `--flow` and/or `--index N`. Use `.\audioctl.exe list` (or `--json`) to see devices in the same GUI order.
 
@@ -314,10 +318,7 @@ Sample output:
 <br>
 
 ### 6) Name match without `--flow` and multiple results
-If both Render and Capture have a device matching “USB”, you’ll see:
-```
-ERROR: multiple matches; specify --index
-```
+If both Render and Capture have a device matching “USB”, you’ll see the `Multiple device matches:` list shown above (exit code `4`).
 Disambiguate by flow and/or index:
 ```ps1
 .\audioctl.exe set-volume --name "USB" --flow Capture --unmute --index 0
@@ -369,11 +370,12 @@ audioctl listen
 ```
 
 Disambiguation behavior:
-- If name selection matches more than one active capture device and you don’t pass `--index`, the command prints the matching candidates in GUI order (with indices) and exits with:
-  ```
-  ERROR: multiple matches; specify --index
-  ```
+- If name selection matches more than one active capture device and you don’t pass `--index`, the command prints the matching candidates in GUI order (with indices), ending with `Use --index to disambiguate.`, and exits with code `4`.
   Rerun with `--index N` (0‑based, GUI‑order for the Capture flow). Use `.\audioctl.exe list` (or `--json`) to see the same order.
+
+How the change is applied:
+- Both the Listen check box and the playback target are set through the Windows audio API (the same call the Sound control panel uses). An open Listen tab updates while you watch, and Administrator rights are not normally needed.
+- If that call fails, audioctl falls back to its older method (endpoint property store for the check box, HKLM registry for the target, which may require Administrator).
 
 Notes about JSON output:
 - Success prints compact, single‑line JSON.
@@ -459,12 +461,13 @@ Tips:
 ---
 
 # Audio Enhancements (SysFX) – Vendor Toggles (CLI)
-Use `.\audioctl.exe enhancements` to enable or disable “Audio Enhancements” (SysFX) on an endpoint using a vendor‑first method. Many drivers (e.g., Realtek/Waves) expose Enhancements via device‑specific registry DWORDs under MMDevices; this tool writes those DWORDs (when known) and verifies the change.
+Use `.\audioctl.exe enhancements` to enable or disable “Audio Enhancements” (SysFX) on an endpoint using a learned (vendor) toggle. Drivers store Enhancements and effect settings as endpoint properties under MMDevices; `--learn` records which value changes on your device, and the toggle then sets that value.
 
 Key points:
-- Control is vendor‑only at runtime: if no vendor toggle is known for the target endpoint, the command fails and asks you to use `--learn` first.
-- Windows’ `Disable_SysFx` is still read for diagnostics, not used to control state here.
-- HKLM writes require Administrator privileges; use `--prefer-hklm` if your driver only honors HKLM.
+- A learned toggle is required: if none is known for the target endpoint, the command fails and asks you to use `--learn` first.
+- Each value is sent through the Windows audio API first (the same call the Sound control panel uses), so the audio engine actually reloads its effects and an open Sound control panel window updates. The registry is then written as before. Details: [VENDOR_TOGGLES.md](VENDOR_TOGGLES.md), section 5.
+- If the Windows API write is skipped (for example the driver has not created the value yet), only the registry is written and the audio may not change. Run with `AUDIOCTL_DEBUG=1` and check the `live write` lines in `audioctl_gui.log`.
+- Registry writes to HKLM require Administrator privileges. Registry writes follow the `hives` order stored in the learned entry. `--prefer-hklm` only applies to `--learn-fx`, where it records HKLM before HKCU in the new rule.
 
 You must specify exactly one of:
 - `--enable`    (turn Enhancements ON)
@@ -478,7 +481,6 @@ audioctl enhancements
   (--id <ENDPOINT-ID> | --name <NAME>) [--flow <Render|Capture>]
   (--enable | --disable)
   [--index <N>] [--regex]
-  [--prefer-hklm]
   [--vendor-ini <PATH>]
 
 # Learn a vendor DWORD (you toggle the Windows UI; the tool captures A/B and appends to INI)
@@ -522,7 +524,7 @@ Beyond the main switch, you can manage individual effects (per-device) after lea
 Notes about JSON output:
 - Success prints compact, single‑line JSON, e.g.:
   ```json
-  {"enhancementsSet":{"id":"{ENDPOINT-ID}","name":"Speakers (Realtek(R) Audio)","enabled":true,"verifiedBy":"vendor:realtek_waves_primary"}}
+  {"enhancementsSet":{"id":"{ENDPOINT-ID}","name":"Speakers (Realtek(R) Audio)","enabled":true,"verifiedBy":"vendor:vendor_{1da5d803-d492-4edd-8c23-e0c0ffee7f0e},5"}}
   ```
   <br>
 
@@ -573,7 +575,7 @@ Fast, side‑effect‑free commands perfect for status bars, hotkeys, and script
   .\audioctl.exe get-listen --id "{ENDPOINT-ID}" --playback-target-id
   ```
   ```json
-  {"id":"{ENDPOINT-ID}","name":"Microphone","flow":"Capture","listenEnabled":true,"playbackTargetId":"{RENDER-GUID}","playbackTargetName":"Headphones (External DAC)"}}
+  {"id":"{ENDPOINT-ID}","name":"Microphone","flow":"Capture","listenEnabled":true,"playbackTargetId":"{RENDER-GUID}","playbackTargetName":"Headphones (External DAC)"}
   ```
 
 <br>
@@ -632,7 +634,7 @@ Use `.\audioctl.exe wait` to block until a device becomes active (appears) or un
 - Exit codes:
   - 0: found a matching active device
   - 3: timeout
-  - 4: multiple matches (rerun with `--index`)
+- If several devices match and `--index` is not given, the first match in GUI order is returned. With `--index N`, the command keeps waiting until a match with that index appears.
 - Tips:
   - Prefer `--id` when you know it.
   - Add `--flow` when the name appears in both flows.
@@ -694,15 +696,19 @@ Use `.\audioctl.exe wait` to block until a device becomes active (appears) or un
       .\audioctl.exe discover-enhancements --id "{ENDPOINT-ID}" --flow Render --output-dir "." --ini-snippet ".\vendor_snippets.ini"
       ```
       Use the suggested INI snippet or share the TXT/JSON for analysis.
-  - Permissions and hive preference:
-    - Some drivers only honor HKLM. Re-run the toggle with:
+  - The check box changes but the audio does not:
+    - Run the toggle with debug logging and read `audioctl_gui.log`:
       ```ps1
-      .\audioctl.exe enhancements --id "{ENDPOINT-ID}" --flow Render --enable --prefer-hklm
+      $env:AUDIOCTL_DEBUG = "1"; .\audioctl.exe enhancements --id "{ENDPOINT-ID}" --flow Render --disable
       ```
-      (Run an elevated console if HKLM writes are required.)
+      `live write ... hr=0x00000000` means Windows accepted the change. `live write skipped (...)` gives the reason only the registry was written; for `value not in registry`, toggle the setting once in the Windows Sound UI so the driver creates the value, then retry.
+    - Confirm with an audio measurement rather than the registry.
+  - Permissions:
+    - Registry writes to HKLM need an elevated console. The Windows API write does not.
   - Confirm selection and INI placement:
     - Make sure you’re targeting the correct endpoint/flow (use `--flow` and `--index` if needed).
-    - Verify `vendor_toggles.ini` is at the expected path (exe directory if writable, otherwise `%LOCALAPPDATA%\audioctl\vendor_toggles.ini`) and that your endpoint GUID is listed under `devices =` in the learned section.
+    - Verify `vendor_toggles.ini` is at the expected path (exe directory if writable, otherwise `%LOCALAPPDATA%\audioctl\vendor_toggles.ini`).
+    - A learned entry applies to any endpoint whose live registry value matches the entry's enable or disable value; the GUIDs under `devices =` are a record of where it was learned, not a requirement.
 
 ---
 
@@ -787,7 +793,7 @@ Used for the underlying Windows Core Audio API endpoint wrappers.<br>
 
 Used for COM interface handling and PROPVARIANT support.<br>
 ### The Windows Audio Community:
-For historical research into the undocumented IPolicyConfig and IPolicyConfigFx interfaces used for default endpoint selection.
+For historical research into the undocumented IPolicyConfig and IPolicyConfigFx interfaces used for default endpoint selection and endpoint property changes.
 
 ---
 

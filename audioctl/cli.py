@@ -952,7 +952,6 @@ def cmd_enhancements(args):
         return 1
     ok, verified_by, state = _apply_enhancements(
         target["id"], target["flow"], enable,
-        prefer_hklm=args.prefer_hklm,
         allow_universal_scan=False,
         vendor_ini_path=getattr(args, "vendor_ini", None)
     )
@@ -1390,7 +1389,7 @@ def build_parser():
     p_fx.add_argument("--index", type=int, help="GUI-order index among matches")
     p_fx.add_argument("--regex", action="store_true", help="Treat name or FX filters as regular expressions")
     p_fx.add_argument("--prefer-hklm", action="store_true",
-                      help="For learned INI toggles that write registry values, prefer HKLM ordering (Admin typically required).")
+                      help="With --learn-fx only: record HKLM before HKCU in the learned rule (Admin typically required).")
     p_fx.add_argument("--vendor-ini", help="Path to vendor_toggles.ini (default: next to the EXE).")
     p_fx.add_argument("--learn", action="store_true",
                       help="Manual learn (you toggle Windows UI). Captures A/B and writes vendor INI; no Windows fallback is used at runtime.")

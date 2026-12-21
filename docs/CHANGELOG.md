@@ -1,4 +1,27 @@
 # AUDIOCTL.PY CHANGELOG
+## Unreleased
+### Fixes
+- **Enhancements and FX toggles now change the audio:** Learned toggles were written straight into the MMDevices registry. The AudioEndpointBuilder service and the audio engine never saw those writes, so the state reported by audioctl changed while the audio did not (confirmed on an APx515). Each learned value is now sent through the Windows audio API first, then the registry is written as before:
+  - `Properties` / `FxProperties` → `IPolicyConfig::SetPropertyValue`.
+  - `FxProperties\{context}\User|Default|Volatile` → `IAudioSystemEffectsPropertyStore` (Windows 11).
+  - The API write only happens when the value Windows reports matches the registry value, so the encoding is confirmed first; otherwise only the registry is written, as before. See `VENDOR_TOGGLES.md` section 5.
+  - An open Sound control panel window now updates live when Enhancements are toggled.
+- **Listen to this device updates the Sound control panel live:** The Listen check box and playback target are now set through `IPolicyConfig::SetPropertyValue`, so an open Listen tab updates while you watch, and setting the playback target does not normally need Administrator rights. The previous property store / registry writes remain as a fallback.
+- **Diagnostics read the real Disable_SysFx value:** `diag-sysfx`, `discover-enhancements` and learn snapshots used the wrong property key (`{e4870e26-...},2`). They now use `PKEY_AudioEndpoint_Disable_SysFx` (`{1da5d803-d492-4edd-8c23-e0c0ffee7f0e},5`) and match the exact value name.
+- **PolicyConfigFx diagnostic reads fixed:** The local `IPolicyConfigFx` definition was missing `ResetDeviceFormat`, so later methods were called through the wrong vtable slot, and `GetPropertyValue` was called in a way comtypes rejects. `enhancementsEnabled_live_com` in `diag-sysfx` now returns a real value instead of always `null`.
+- **PROPVARIANT buffer overrun:** The locally defined PROPVARIANT used for property store reads (Listen state, device names, diagnostics) was 16 bytes on 64-bit Windows instead of 24, so every read wrote 8 bytes past the buffer. Both local definitions are now full size.
+
+### Changes
+- **`--prefer-hklm` is now documented for `--learn-fx` only:** It never had an effect on `enhancements --enable/--disable` (registry writes follow the `hives` order in the learned entry). It is no longer passed on there and was removed from those command templates and the help text. It is still accepted so existing scripts do not break.
+
+### Documentation
+- README, Engineering Guide and Vendor Toggles guide updated for the Windows-API write path, the corrected Disable_SysFx key, actual multiple-match messages, `wait` exit codes, and `--prefer-hklm`. Build guide corrected (`py -3.13`, persistent `.\venv`, step numbering).
+
+### Compatibility
+- No CLI commands, output shapes or exit codes changed. Scripts that pass `--prefer-hklm` with `--enable/--disable` keep working.
+
+---
+
 ## v1.5.5.0 - [current]
 ### GUI Themes
 - **Dark / Light / System theme system:** Added a theme selector in the GUI top bar that restyles the entire interface. Dark and Light use the `clam` ttk theme for full color control; System follows the native Windows theme.
