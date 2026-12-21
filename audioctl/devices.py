@@ -2041,3 +2041,261 @@ def _verify_effect_only(device_id, flow, expected_enabled, timeout=2.5, interval
             ok_streak = 0
         _time.sleep(interval)
     return False, None, last_state
+
+# --- Live endpoint property writes (Windows audio service notified) ---
+# A registry write alone changes the stored value but not the audio: the
+# AudioEndpointBuilder service keeps its own copy of the endpoint properties
+# and the audio engine only reloads its effects (APOs) when a change arrives
+# through the Windows property APIs. These helpers push a learned value through
+# the same APIs the Sound control panel uses:
+#   - Properties / FxProperties:      IPolicyConfig::SetPropertyValue (bFxStore)
+#   - FxProperties\{context}\User etc: IAudioSystemEffectsPropertyStore (Windows 11)
+# A write is only made when the value Windows reports right now encodes exactly
+# like the value in the registry, so the PROPVARIANT encoding is confirmed for
+# that value before anything is changed. Otherwise nothing is written here and
+# the caller's registry write runs as before.
+_LIVE_PKEY_NAME_RE = re.compile(r'^\{([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})\},(\d+)$')
+_LIVE_CTX_SUBKEY_RE = re.compile(r'^FxProperties\\(\{[0-9a-fA-F-]{36}\})\\(Default|User|Volatile)$', re.IGNORECASE)
+_LIVE_VT_I2, _LIVE_VT_I4, _LIVE_VT_BOOL, _LIVE_VT_UI2, _LIVE_VT_UI4, _LIVE_VT_LPWSTR, _LIVE_VT_CLSID = 2, 3, 11, 18, 19, 31, 72
+_LIVE_VT_SIZES = {_LIVE_VT_I2: 2, _LIVE_VT_I4: 4, _LIVE_VT_BOOL: 2, _LIVE_VT_UI2: 2, _LIVE_VT_UI4: 4}
+_LIVE_IID_POLICY_CONFIG = "{F8679F50-850A-41CF-9C72-430F290290C8}"
+_LIVE_CLSID_POLICY_CONFIG = "{870AF99C-171D-4F9E-AF0D-E63DF40C2BC9}"
+_LIVE_IID_SFX_PROPERTY_STORE = "{302AE7F9-D7E0-43E4-971B-1F8293613D2A}"
+_LIVE_DEFS = None
+
+def _live_defs():
+    """Cached raw ctypes definitions (defined once; see stability principle 3)."""
+    global _LIVE_DEFS
+    if _LIVE_DEFS is not None:
+        return _LIVE_DEFS
+    CALL = ctypes.WINFUNCTYPE if ctypes.sizeof(ctypes.c_void_p) == 4 else ctypes.CFUNCTYPE
+    class PROPERTYKEY(ctypes.Structure):
+        _fields_ = (("fmtid", GUID), ("pid", wintypes.DWORD))
+    class PV(ctypes.Structure):
+        # Full-size PROPVARIANT buffer (header + 16 bytes covers x86 and x64).
+        _fields_ = (("vt", ctypes.c_ushort), ("r1", ctypes.c_ushort), ("r2", ctypes.c_ushort),
+                    ("r3", ctypes.c_ushort), ("data", ctypes.c_ubyte * 16))
+    vp = ctypes.c_void_p
+    _LIVE_DEFS = {
+        "PROPERTYKEY": PROPERTYKEY,
+        "PV": PV,
+        "QueryInterface": CALL(ctypes.c_long, vp, POINTER(GUID), POINTER(vp)),
+        "Release": CALL(ctypes.c_ulong, vp),
+        # IPolicyConfig (Win7+): slot 11 GetPropertyValue, slot 12 SetPropertyValue
+        "PC_Get": CALL(ctypes.c_long, vp, wintypes.LPCWSTR, wintypes.BOOL, POINTER(PROPERTYKEY), POINTER(PV)),
+        "PC_Set": CALL(ctypes.c_long, vp, wintypes.LPCWSTR, wintypes.BOOL, POINTER(PROPERTYKEY), POINTER(PV)),
+        # IMMDevice slot 3 Activate
+        "Activate": CALL(ctypes.c_long, vp, POINTER(GUID), wintypes.DWORD, POINTER(PV), POINTER(vp)),
+        # IAudioSystemEffectsPropertyStore slots 3/4/5 Open{Default,User,Volatile}PropertyStore
+        "OpenStore": CALL(ctypes.c_long, vp, wintypes.DWORD, POINTER(vp)),
+        # IPropertyStore slots 5 GetValue, 6 SetValue, 7 Commit
+        "PS_Get": CALL(ctypes.c_long, vp, POINTER(PROPERTYKEY), POINTER(PV)),
+        "PS_Set": CALL(ctypes.c_long, vp, POINTER(PROPERTYKEY), POINTER(PV)),
+        "PS_Commit": CALL(ctypes.c_long, vp),
+    }
+    return _LIVE_DEFS
+
+def _live_vtbl(ptr_value):
+    return ctypes.cast(ctypes.c_void_p(ptr_value), POINTER(POINTER(ctypes.c_void_p))).contents
+
+def _live_release(ptr_value):
+    if ptr_value:
+        try:
+            d = _live_defs()
+            d["Release"](_live_vtbl(ptr_value)[2])(ptr_value)
+        except Exception:
+            pass
+
+def _live_pv_clear(pv):
+    try:
+        ole32 = ctypes.OleDLL("ole32.dll")
+        ole32.PropVariantClear(ctypes.byref(pv))
+    except Exception:
+        pass
+
+def _live_encode(reg_type, data):
+    """
+    Registry value -> (vt, payload) as Windows stores endpoint properties:
+      REG_DWORD  -> VT_UI4
+      REG_SZ     -> VT_LPWSTR (payload is the str)
+      REG_BINARY -> serialized PROPVARIANT: VARTYPE in the first 2 bytes, value from byte 8
+                    (only fixed-size integer/bool types are handled)
+    Returns None if the value cannot be encoded safely.
+    """
+    import struct
+    try:
+        if reg_type == winreg.REG_DWORD:
+            return _LIVE_VT_UI4, struct.pack("<I", int(data) & 0xFFFFFFFF)
+        if reg_type == winreg.REG_SZ:
+            return _LIVE_VT_LPWSTR, str(data)
+        if reg_type == winreg.REG_BINARY:
+            b = bytes(data or b"")
+            if len(b) < 8:
+                return None
+            vt = struct.unpack_from("<H", b, 0)[0]
+            size = _LIVE_VT_SIZES.get(vt)
+            if size is None or len(b) < 8 + size:
+                return None
+            return vt, b[8:8 + size]
+    except Exception:
+        return None
+    return None
+
+def _live_pv_matches(pv, enc):
+    vt, payload = enc
+    if int(pv.vt) != vt:
+        return False
+    if vt == _LIVE_VT_LPWSTR:
+        import struct
+        ptr = struct.unpack_from("P", bytes(pv.data), 0)[0]
+        return bool(ptr) and ctypes.wstring_at(ptr) == payload
+    return bytes(pv.data[:len(payload)]) == payload
+
+def _live_fill_pv(pv, enc, keep):
+    """Write an encoded value into a zeroed PV. keep holds buffers that must outlive the call."""
+    import struct
+    vt, payload = enc
+    pv.vt = vt
+    if vt == _LIVE_VT_LPWSTR:
+        buf = ctypes.create_unicode_buffer(payload)
+        keep.append(buf)
+        ctypes.memmove(ctypes.addressof(pv.data), struct.pack("P", ctypes.addressof(buf)), ctypes.sizeof(ctypes.c_void_p))
+    else:
+        ctypes.memmove(ctypes.addressof(pv.data), payload, len(payload))
+
+def _live_read_registry(hives, base, value_name):
+    for h in hives:
+        hive = winreg.HKEY_LOCAL_MACHINE if str(h).upper() == "HKLM" else winreg.HKEY_CURRENT_USER
+        try:
+            with winreg.OpenKey(hive, base, 0, winreg.KEY_READ) as key:
+                val, typ = winreg.QueryValueEx(key, value_name)
+                return val, typ
+        except OSError:
+            continue
+    return None, None
+
+def _push_endpoint_property_live(device_id, flow, subkey, value_name, reg_type, data, hives=("HKLM", "HKCU")):
+    """
+    Push one learned endpoint property value through the Windows audio APIs so the
+    audio service and the effects (APOs) see the change. Returns True only if
+    Windows accepted the write. Never raises; on any failure the caller's registry
+    write is the only write, as before.
+    """
+    import sys, gc
+    if not sys.platform.startswith("win"):
+        return False
+    try:
+        m = _LIVE_PKEY_NAME_RE.match((value_name or "").strip())
+        if not m:
+            return False
+        sub = (subkey or "").strip().strip("\\")
+        ctx_m = _LIVE_CTX_SUBKEY_RE.match(sub)
+        if sub.lower() == "fxproperties":
+            mode = "policy"
+            bfx = True
+        elif sub.lower() == "properties":
+            mode = "policy"
+            bfx = False
+        elif ctx_m:
+            mode = "sfx"
+            bfx = None
+        else:
+            _dbg(f"live write skipped (unsupported subkey): {subkey}")
+            return False
+        enc_new = _live_encode(reg_type, data)
+        if enc_new is None:
+            _dbg(f"live write skipped (unsupported value type): {value_name}")
+            return False
+        flow_name = "Render" if str(flow).lower().startswith("r") else "Capture"
+        guid = _extract_endpoint_guid_from_device_id(device_id)
+        if not guid:
+            return False
+        base = rf"SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\{flow_name}\{guid}\{sub}"
+        cur_val, cur_typ = _live_read_registry(hives or ("HKLM", "HKCU"), base, value_name)
+        if cur_typ is None:
+            _dbg(f"live write skipped (value not in registry): {sub}\\{value_name}")
+            return False
+        enc_cur = _live_encode(cur_typ, cur_val)
+        if enc_cur is None or enc_cur[0] != enc_new[0]:
+            _dbg(f"live write skipped (type mismatch): {sub}\\{value_name}")
+            return False
+
+        d = _live_defs()
+        pkey = d["PROPERTYKEY"](GUID("{" + m.group(1) + "}"), wintypes.DWORD(int(m.group(2))))
+        keep = []
+        ok = False
+        with _com_context():
+            gc_was_enabled = gc.isenabled()
+            if gc_was_enabled:
+                gc.disable()
+            iface = None   # raw interface pointer we own
+            store = None   # raw IPropertyStore pointer we own (sfx mode)
+            pv_cur = d["PV"]()
+            try:
+                if mode == "policy":
+                    punk = CoCreateInstance(GUID(_LIVE_CLSID_POLICY_CONFIG), interface=IUnknown, clsctx=CLSCTX_ALL)
+                    punk_val = ctypes.cast(punk, ctypes.c_void_p).value
+                    out = ctypes.c_void_p()
+                    iid = GUID(_LIVE_IID_POLICY_CONFIG)
+                    hr = d["QueryInterface"](_live_vtbl(punk_val)[0])(punk_val, byref(iid), byref(out))
+                    if hr != 0 or not out.value:
+                        _dbg(f"live write: IPolicyConfig QI failed hr=0x{hr & 0xFFFFFFFF:08X}")
+                        return False
+                    iface = out.value
+                    vt = _live_vtbl(iface)
+                    hr = d["PC_Get"](vt[11])(iface, device_id, bfx, byref(pkey), byref(pv_cur))
+                    if hr != 0 or not _live_pv_matches(pv_cur, enc_cur):
+                        _dbg(f"live write skipped (Windows value differs from registry) hr=0x{hr & 0xFFFFFFFF:08X} vt={pv_cur.vt}: {sub}\\{value_name}")
+                        return False
+                    pv_new = d["PV"]()
+                    _live_fill_pv(pv_new, enc_new, keep)
+                    hr = d["PC_Set"](vt[12])(iface, device_id, bfx, byref(pkey), byref(pv_new))
+                    ok = (hr == 0)
+                    _dbg(f"live write IPolicyConfig.SetPropertyValue(bFxStore={bfx}) {sub}\\{value_name} hr=0x{hr & 0xFFFFFFFF:08X}")
+                else:
+                    ctx_guid = GUID(ctx_m.group(1))
+                    which = ctx_m.group(2).lower()
+                    slot = {"default": 3, "user": 4, "volatile": 5}[which]
+                    enumerator = CoCreateInstance(CLSID_MMDeviceEnumerator, interface=IMMDeviceEnumerator, clsctx=CLSCTX_ALL)
+                    dev = enumerator.GetDevice(device_id)
+                    dev_val = ctypes.cast(dev, ctypes.c_void_p).value
+                    act = d["PV"]()
+                    act.vt = _LIVE_VT_CLSID
+                    import struct
+                    keep.append(ctx_guid)
+                    ctypes.memmove(ctypes.addressof(act.data), struct.pack("P", ctypes.addressof(ctx_guid)), ctypes.sizeof(ctypes.c_void_p))
+                    iid = GUID(_LIVE_IID_SFX_PROPERTY_STORE)
+                    out = ctypes.c_void_p()
+                    hr = d["Activate"](_live_vtbl(dev_val)[3])(dev_val, byref(iid), 1, byref(act), byref(out))  # CLSCTX_INPROC_SERVER
+                    if hr != 0 or not out.value:
+                        _dbg(f"live write: IAudioSystemEffectsPropertyStore activate failed hr=0x{hr & 0xFFFFFFFF:08X}")
+                        return False
+                    iface = out.value
+                    ps = ctypes.c_void_p()
+                    hr = d["OpenStore"](_live_vtbl(iface)[slot])(iface, 2, byref(ps))  # STGM_READWRITE
+                    if hr != 0 or not ps.value:
+                        _dbg(f"live write: Open{which}PropertyStore failed hr=0x{hr & 0xFFFFFFFF:08X}")
+                        return False
+                    store = ps.value
+                    vt = _live_vtbl(store)
+                    hr = d["PS_Get"](vt[5])(store, byref(pkey), byref(pv_cur))
+                    if hr != 0 or not _live_pv_matches(pv_cur, enc_cur):
+                        _dbg(f"live write skipped (Windows value differs from registry) hr=0x{hr & 0xFFFFFFFF:08X} vt={pv_cur.vt}: {sub}\\{value_name}")
+                        return False
+                    pv_new = d["PV"]()
+                    _live_fill_pv(pv_new, enc_new, keep)
+                    hr = d["PS_Set"](vt[6])(store, byref(pkey), byref(pv_new))
+                    if hr == 0:
+                        hr = d["PS_Commit"](vt[7])(store)
+                    ok = (hr == 0)
+                    _dbg(f"live write IAudioSystemEffectsPropertyStore({which}) {sub}\\{value_name} hr=0x{hr & 0xFFFFFFFF:08X}")
+            finally:
+                _live_pv_clear(pv_cur)
+                _live_release(store)
+                _live_release(iface)
+                if gc_was_enabled:
+                    gc.enable()
+        return ok
+    except Exception as e:
+        _dbg(f"live write error: {e}")
+        return False
