@@ -387,7 +387,7 @@ def run_audioctl_interactive(args_list, prompt_patterns, expect_ok=True):
                 # Decide what to show
                 msg_text = custom_message if custom_message is not None else line.strip()
                 try:
-                    messagebox.showinfo(title, msg_text)
+                    _msgbox.showinfo(title, msg_text)
                 except Exception:
                     pass
                 # Simulate pressing Enter (unblocks the CLI input()).
@@ -416,9 +416,179 @@ def run_audioctl_interactive(args_list, prompt_patterns, expect_ok=True):
     return rc, out_text, err_text
 
 
+class _ThemedMessageBox:
+    """
+    Stand-in for tkinter.messagebox, used for every message this GUI shows.
+    Light / System: the standard Windows message box, exactly as before.
+    Dark: a Tk dialog in the dark theme (dark title bar included) with the
+    same buttons, default button, sound, keys and return value, because the
+    Windows message box itself cannot be drawn dark.
+    """
+    _ICONS = {
+        "info": "::tk::icons::information",
+        "warning": "::tk::icons::warning",
+        "error": "::tk::icons::error",
+        "question": "::tk::icons::question",
+    }
+    # MessageBeep types matching the Windows message box icons.
+    _BEEPS = {"info": 0x40, "warning": 0x30, "error": 0x10, "question": 0x20}
+    _LABELS = {"ok": "OK", "cancel": "Cancel", "yes": "Yes", "no": "No"}
+
+    def __init__(self):
+        self.gui = None  # set by AudioGUI
+
+    def _use_dark(self):
+        g = self.gui
+        try:
+            return g is not None and (g.theme or "").lower() == "dark" and bool(g.root.winfo_exists())
+        except Exception:
+            return False
+
+    def showinfo(self, title=None, message=None, **options):
+        if not self._use_dark():
+            return messagebox.showinfo(title, message, **options)
+        self._dialog("info", title, message, ("ok",), options)
+        return "ok"
+
+    def showwarning(self, title=None, message=None, **options):
+        if not self._use_dark():
+            return messagebox.showwarning(title, message, **options)
+        self._dialog("warning", title, message, ("ok",), options)
+        return "ok"
+
+    def showerror(self, title=None, message=None, **options):
+        if not self._use_dark():
+            return messagebox.showerror(title, message, **options)
+        self._dialog("error", title, message, ("ok",), options)
+        return "ok"
+
+    def askyesno(self, title=None, message=None, **options):
+        if not self._use_dark():
+            return messagebox.askyesno(title, message, **options)
+        return self._dialog("question", title, message, ("yes", "no"), options) == "yes"
+
+    def askokcancel(self, title=None, message=None, **options):
+        if not self._use_dark():
+            return messagebox.askokcancel(title, message, **options)
+        return self._dialog("question", title, message, ("ok", "cancel"), options) == "ok"
+
+    def _dialog(self, icon, title, message, buttons, options):
+        gui = self.gui
+        root = gui.root
+        parent = options.get("parent") or root
+        try:
+            if not parent.winfo_viewable():
+                parent = None  # e.g. main window still hidden during startup
+        except Exception:
+            parent = None
+        prev_focus = None
+        prev_grab = None
+        try:
+            prev_focus = root.focus_get()
+            prev_grab = root.grab_current()
+        except Exception:
+            pass
+
+        top = tk.Toplevel(root)
+        top.withdraw()
+        top.title(title or "")
+        gui._theme_toplevel(top)
+        top.resizable(False, False)
+        if parent is not None:
+            top.transient(parent)
+
+        body = ttk.Frame(top, padding=(18, 18, 18, 12))
+        body.pack(fill="both", expand=True)
+        try:
+            ttk.Label(body, image=self._ICONS[icon]).grid(row=0, column=0, sticky="n", padx=(0, 12))
+        except Exception:
+            pass
+        ttk.Label(body, text=message or "", justify="left", wraplength=560).grid(row=0, column=1, sticky="w")
+        bar = ttk.Frame(top, padding=(18, 0, 18, 14))
+        bar.pack(fill="x")
+
+        result = {"value": None}
+        btns = {}
+
+        def choose(key):
+            result["value"] = key
+            top.destroy()
+
+        # Pack from the right so the buttons read in normal order (OK Cancel / Yes No).
+        for key in reversed(buttons):
+            b = ttk.Button(bar, text=self._LABELS[key], command=lambda k=key: choose(k))
+            b.pack(side="right", padx=(8, 0))
+            btns[key] = b
+
+        default = options.get("default")
+        if default not in btns:
+            default = buttons[0]
+        # Same as the Windows box: OK-only and OK/Cancel close with Esc or X;
+        # Yes/No can only be answered with a button.
+        cancel_key = "cancel" if "cancel" in buttons else ("ok" if buttons == ("ok",) else None)
+
+        def on_close(_e=None):
+            if cancel_key:
+                choose(cancel_key)
+
+        def on_return(_e=None):
+            w = top.focus_get()
+            if isinstance(w, ttk.Button) and w in btns.values():
+                w.invoke()
+            else:
+                btns[default].invoke()
+
+        top.protocol("WM_DELETE_WINDOW", on_close)
+        top.bind("<Escape>", on_close)
+        top.bind("<Return>", on_return)
+
+        # Center over the parent window (or the screen when there is none).
+        top.update_idletasks()
+        w, h = top.winfo_reqwidth(), top.winfo_reqheight()
+        if parent is not None:
+            x = parent.winfo_rootx() + (parent.winfo_width() - w) // 2
+            y = parent.winfo_rooty() + (parent.winfo_height() - h) // 2
+        else:
+            x = (top.winfo_screenwidth() - w) // 2
+            y = (top.winfo_screenheight() - h) // 2
+        top.geometry(f"+{max(0, x)}+{max(0, y)}")
+        top.deiconify()
+        try:
+            import winsound
+            winsound.MessageBeep(self._BEEPS[icon])
+        except Exception:
+            pass
+        try:
+            btns[default].focus_set()
+        except Exception:
+            pass
+        try:
+            top.grab_set()
+        except Exception:
+            pass
+        top.wait_window()
+
+        # Give modal state and focus back to whatever had them before.
+        try:
+            if prev_grab is not None and prev_grab.winfo_exists():
+                prev_grab.grab_set()
+        except Exception:
+            pass
+        try:
+            if prev_focus is not None and prev_focus.winfo_exists():
+                prev_focus.focus_set()
+        except Exception:
+            pass
+        return result["value"]
+
+
+_msgbox = _ThemedMessageBox()
+
+
 class AudioGUI:
     def __init__(self, root):
         self.root = root
+        _msgbox.gui = self
         self.root.title("Mr5niper's Audio Control  v1.5.5.0  06-04-2026")
         # Style and theme
         style = ttk.Style(self.root)
@@ -1266,6 +1436,27 @@ class AudioGUI:
             pass
         self._set_title_bar_dark((self.theme or "System").lower() == "dark", top)
 
+        # Tk rebuilds a dialog's outer window when transient(), resizable() or
+        # iconbitmap() run after this, which drops the title bar setting. Apply it
+        # again each time the dialog is shown.
+        def _on_map(e, top=top):
+            if e.widget is not top:
+                return
+
+            def _apply():
+                try:
+                    if top.winfo_exists():
+                        self._set_title_bar_dark((self.theme or "System").lower() == "dark", top)
+                except Exception:
+                    pass
+
+            top.after_idle(_apply)
+
+        try:
+            top.bind("<Map>", _on_map, add="+")
+        except Exception:
+            pass
+
     def _theme_text(self, txt):
         """Apply the current theme colors to a classic tk.Text widget."""
         colors = self._theme_colors or {}
@@ -1477,7 +1668,7 @@ class AudioGUI:
             # NEW: start incremental background state population
             self._schedule_state_population()
         except Exception as e:
-            messagebox.showerror("Error", f"Failed to list devices:\n{e}")
+            _msgbox.showerror("Error", f"Failed to list devices:\n{e}")
             self.set_status("Failed to refresh devices")
 
     def _schedule_state_population(self):
@@ -1934,7 +2125,7 @@ class AudioGUI:
             except Exception:
                 pass
             try:
-                messagebox.showerror("Error", f"Failed to build menu:\n{e}")
+                _msgbox.showerror("Error", f"Failed to build menu:\n{e}")
             except Exception:
                 pass
             self.set_status("Failed to build menu")
@@ -1998,7 +2189,7 @@ class AudioGUI:
                 display_args = ["set-default", "--recording-name", d["name"], "--index", str(d["_index"]), "--recording-role", "all"]
             
             if not is_admin():
-                if not messagebox.askyesno(
+                if not _msgbox.askyesno(
                     "Administrator recommended",
                     "Setting default device may require Administrator privileges on some systems.\n\nContinue?"
                 ):
@@ -2023,7 +2214,7 @@ class AudioGUI:
         except Exception as e:
             from .logging_setup import _log
             _log(f"GUI action: set-default failed via CLI id={d['id']} name={d['name']} error={e}")
-            messagebox.showerror("Error", f"Failed to set default:\n{e}")
+            _msgbox.showerror("Error", f"Failed to set default:\n{e}")
             self.set_status("Failed to set default")
 
     def on_set_volume(self):
@@ -2080,12 +2271,12 @@ class AudioGUI:
                 st["volume"] = final
             else:
                 _log(f"GUI action: set-volume failed via CLI id={d['id']} name={d['name']} rc={rc} err={err}")
-                messagebox.showerror("Error", f"Failed to set volume/mute:\n{err or out}")
+                _msgbox.showerror("Error", f"Failed to set volume/mute:\n{err or out}")
                 self.set_status("Failed to set volume")
         except Exception as e:
             from .logging_setup import _log
             _log(f"GUI action: set-volume error via CLI id={d['id']} name={d['name']} err={e}")
-            messagebox.showerror("Error", f"Failed to set volume:\n{e}")
+            _msgbox.showerror("Error", f"Failed to set volume:\n{e}")
             self.set_status("Failed to set volume")
 
     def on_toggle_mute(self):
@@ -2153,12 +2344,12 @@ class AudioGUI:
                 st["muted"] = bool(final)
             else:
                 _log(f"GUI action: toggle-mute failed via CLI id={d['id']} name={d['name']} rc={rc} err={err}")
-                messagebox.showerror("Error", f"Failed to change mute state:\n{err or out}")
+                _msgbox.showerror("Error", f"Failed to change mute state:\n{err or out}")
                 self.set_status("Failed to change mute state")
         except Exception as e:
             from .logging_setup import _log
             _log(f"GUI action: toggle-mute error via CLI id={d['id']} name={d['name']} err={e}")
-            messagebox.showerror("Error", f"Failed to toggle mute:\n{e}")
+            _msgbox.showerror("Error", f"Failed to toggle mute:\n{e}")
             self.set_status("Failed to change mute state")
 
     def on_toggle_listen(self):
@@ -2168,7 +2359,7 @@ class AudioGUI:
         if not d:
             return
         if d["flow"] != "Capture":
-            messagebox.showinfo(
+            _msgbox.showinfo(
                 "Not a capture device",
                 "Listen can only be toggled for capture (recording) devices."
             )
@@ -2194,7 +2385,7 @@ class AudioGUI:
             elif current is False:
                 enable = True
             else:
-                choice = messagebox.askyesno(
+                choice = _msgbox.askyesno(
                     "Toggle Listen",
                     "Enable 'Listen to this device' for this capture device?\n\n"
                     "Yes = Enable\nNo = Disable"
@@ -2229,12 +2420,12 @@ class AudioGUI:
                 st["listenEnabled"] = bool(final)
             else:
                 _log(f"Listen toggle failed via CLI for {d['name']} ({d['id']}): rc={rc} err={err}")
-                messagebox.showerror("Error", f"Failed to toggle Listen:\n{err or out}")
+                _msgbox.showerror("Error", f"Failed to toggle Listen:\n{err or out}")
                 self.set_status("Failed to toggle Listen")
         except Exception as e:
             from .logging_setup import _log
             _log(f"Listen toggle exception via CLI for {d['name']} ({d['id']}): {e!r}")
-            messagebox.showerror("Error", f"Failed to toggle Listen:\n{e}")
+            _msgbox.showerror("Error", f"Failed to toggle Listen:\n{e}")
             self.set_status("Failed to toggle Listen")
 
     def on_toggle_enhancements(self):
@@ -2259,7 +2450,7 @@ class AudioGUI:
                 supported = pe.get("supported", True)
             # If GUI knows there is no vendor toggle, do not call CLI and inform the user.
             if not supported:
-                messagebox.showinfo(
+                _msgbox.showinfo(
                     "Enhancements not learned",
                     "No vendor method is available for 'Audio Enhancements' on this device yet.\n\n"
                     "Use 'Learn Enhancements' first, then try again."
@@ -2273,7 +2464,7 @@ class AudioGUI:
             elif st is False:
                 enable = True
             else:
-                choice = messagebox.askyesno(
+                choice = _msgbox.askyesno(
                     "Toggle Enhancements",
                     f"Enable 'Audio Enhancements' for this device?\n\n"
                     f"Device: {d['name']} ({d['flow']})\n\n"
@@ -2319,7 +2510,7 @@ class AudioGUI:
                 st["enhancementsEnabled"] = bool(state)
             else:
                 _log(f"Enhancements toggle via CLI unverified/failed id={d['id']} name={d['name']} data={data}")
-                messagebox.showwarning(
+                _msgbox.showwarning(
                     "Could not verify",
                     "Vendor toggle applied but could not verify final state, or the toggle failed."
                 )
@@ -2327,12 +2518,12 @@ class AudioGUI:
         except RuntimeError as e:
             from .logging_setup import _log
             _log(f"Enhancements toggle error via CLI for {d['name']} ({d['id']}): {e}")
-            messagebox.showerror("Error", str(e))
+            _msgbox.showerror("Error", str(e))
             self.set_status("Failed to toggle Enhancements")
         except Exception as e:
             from .logging_setup import _log
             _log(f"Enhancements toggle exception via CLI for {d['name']} ({d['id']}): {e!r}")
-            messagebox.showerror("Error", f"Failed to toggle Enhancements:\n{e}")
+            _msgbox.showerror("Error", f"Failed to toggle Enhancements:\n{e}")
             self.set_status("Failed to toggle Enhancements")
 
     def on_learn_enhancements(self):
@@ -2414,7 +2605,7 @@ class AudioGUI:
                 if learn_type.get() == "fx":
                     fx = fx_name_var.get().strip()
                     if not fx:
-                        messagebox.showerror("Invalid Input",
+                        _msgbox.showerror("Invalid Input",
                                              "Please enter an effect name.",
                                              parent=choice_dialog)
                         return
@@ -2448,7 +2639,7 @@ class AudioGUI:
             else:
                 self._learn_fx_toggle_via_cli(d, result["fx_name"])
         except Exception as e:
-            messagebox.showerror("Error", f"Learn failed:\n{e}")
+            _msgbox.showerror("Error", f"Learn failed:\n{e}")
             self.set_status("Learn failed")
 
     def _open_main_learn_dialog(self, d):
@@ -2504,7 +2695,7 @@ class AudioGUI:
             "- Only toggle 'Audio Enhancements' for THIS device when prompted.\n\n"
             "Click OK to continue, or Cancel to abort."
         )
-        if not messagebox.askokcancel("Warning – Learn writes registry (persistent)", warn_txt, parent=top):
+        if not _msgbox.askokcancel("Warning – Learn writes registry (persistent)", warn_txt, parent=top):
             self._in_modal_operation = False
             try:
                 top.destroy()
@@ -2559,13 +2750,13 @@ class AudioGUI:
                         try:
                             if "vendorLearned" in info:
                                 msg = info["vendorLearned"]
-                                messagebox.showinfo(
+                                _msgbox.showinfo(
                                     "Learn Enhancements",
                                     f"Learned vendor toggle.\n\nSection: {msg.get('section')}\nINI: {msg.get('iniPath')}"
                                 )
                             elif "vendorAvailable" in info:
                                 msg = info["vendorAvailable"]
-                                messagebox.showinfo(
+                                _msgbox.showinfo(
                                     "Learn Enhancements",
                                     f"Vendor method available.\n\nVendor: {msg.get('vendor')}\nValue: {msg.get('value_name')}"
                                 )
@@ -2575,7 +2766,7 @@ class AudioGUI:
                         self.refresh_devices()
                     else:
                         try:
-                            messagebox.showerror(
+                            _msgbox.showerror(
                                 "Learn Enhancements",
                                 "Learn failed or could not verify a vendor entry.\nSee the log text for details."
                             )
@@ -2656,7 +2847,7 @@ class AudioGUI:
                 "- Only toggle 'Audio Enhancements' for THIS device when prompted.\n\n"
                 "Click OK to continue, or Cancel to abort."
             )
-            if not messagebox.askokcancel("Warning – Learn writes registry (persistent)", warn_txt):
+            if not _msgbox.askokcancel("Warning – Learn writes registry (persistent)", warn_txt):
                 self.set_status("Learn Enhancements: aborted by user")
                 _log(f"GUI action: learn-main cancelled id={d['id']} name={d['name']}")
                 return
@@ -2729,7 +2920,7 @@ class AudioGUI:
                 return None
             data = _extract_last_vendor_json(out)
             if not isinstance(data, dict):
-                messagebox.showwarning(
+                _msgbox.showwarning(
                     "Learn Enhancements",
                     "CLI ran but did not report a learned vendor entry.\n"
                     "See console/log for details."
@@ -2746,7 +2937,7 @@ class AudioGUI:
                     f"INI:     {info.get('iniPath')}\n\n"
                     "You can now use 'Enable/Disable Enhancements' on this device."
                 )
-                messagebox.showinfo("Learn Enhancements", msg)
+                _msgbox.showinfo("Learn Enhancements", msg)
                 self.set_status("Learn Enhancements: vendor learned via CLI")
                 _log(f"GUI action: learn-main success via CLI interactive id={d['id']} name={d['name']} info={info}")
                 self.refresh_devices()
@@ -2758,12 +2949,12 @@ class AudioGUI:
                     f"Value:  {info.get('value_name')}\n\n"
                     "No new INI section was written, but this device can already be controlled."
                 )
-                messagebox.showinfo("Learn Enhancements", msg)
+                _msgbox.showinfo("Learn Enhancements", msg)
                 self.set_status("Learn Enhancements: vendor already available (CLI)")
                 _log(f"GUI action: learn-main vendor-available via CLI interactive id={d['id']} name={d['name']} info={info}")
                 self.refresh_devices()
             else:
-                messagebox.showwarning(
+                _msgbox.showwarning(
                     "Learn Enhancements",
                     "CLI ran but did not report a learned vendor entry.\n"
                     "See console/log for details."
@@ -2803,7 +2994,7 @@ class AudioGUI:
                 "- Do NOT switch devices.\n\n"
                 "Click OK to continue, or Cancel to abort."
             )
-            if not messagebox.askokcancel(f"Warning – Learn FX '{fx_name}'", warn_txt):
+            if not _msgbox.askokcancel(f"Warning – Learn FX '{fx_name}'", warn_txt):
                 self.set_status(f"Learn FX '{fx_name}': aborted by user")
                 _log(f"GUI action: learn-fx cancelled id={d['id']} name={d['name']} fx={fx_name}")
                 return
@@ -2881,12 +3072,12 @@ class AudioGUI:
                     f"INI:     {fx_info.get('iniPath')}\n\n"
                     "The effect will now appear (or be updated) in the context menu."
                 )
-                messagebox.showinfo(f"Learn FX '{fx_name}'", msg)
+                _msgbox.showinfo(f"Learn FX '{fx_name}'", msg)
                 self.set_status(f"Learn FX '{fx_name}': vendor INI updated")
                 _log(f"GUI action: learn-fx success via CLI interactive id={d['id']} name={d['name']} fx={fx_name} info={fx_info}")
                 self.refresh_devices()
             else:
-                messagebox.showwarning(
+                _msgbox.showwarning(
                     f"Learn FX '{fx_name}'",
                     "CLI interactive flow completed but did not report a learned FX entry.\n"
                     "See console/log for details."
@@ -3096,7 +3287,7 @@ class AudioGUI:
                         fx["state"] = bool(state)
                         break
             else:
-                messagebox.showwarning(
+                _msgbox.showwarning(
                     "FX Toggle Failed",
                     f"Could not toggle effect '{fx_name}'.\n"
                     "The effect may not be properly learned for this device."
@@ -3106,11 +3297,11 @@ class AudioGUI:
         except RuntimeError as e:
             from .logging_setup import _log
             _log(f"GUI action: toggle-fx via CLI error id={d['id']} name={d['name']} fx={fx_name} err={e}")
-            messagebox.showerror("Error", f"Failed to toggle {fx_name}:\n{e}")
+            _msgbox.showerror("Error", f"Failed to toggle {fx_name}:\n{e}")
             self.set_status(f"Error toggling {fx_name}")
         except Exception as e:
             from .logging_setup import _log
-            messagebox.showerror("Error", f"Failed to toggle {fx_name}:\n{e}")
+            _msgbox.showerror("Error", f"Failed to toggle {fx_name}:\n{e}")
             self.set_status(f"Error toggling {fx_name}")
             _log(f"GUI action: toggle-fx via CLI exception id={d['id']} name={d['name']} fx={fx_name} err={e}")
 
@@ -3237,7 +3428,7 @@ def launch_gui():
         except Exception:
             pass
         try:
-            messagebox.showerror("Unexpected error", f"{exc.__name__}: {val}\n\nDetails were written to:\n{_log_path()}")
+            _msgbox.showerror("Unexpected error", f"{exc.__name__}: {val}\n\nDetails were written to:\n{_log_path()}")
         except Exception:
             pass
 
@@ -3251,4 +3442,4 @@ def launch_gui():
     except Exception:
         _log_exc("MAINLOOP EXCEPTION")
     _log("launch_gui: mainloop exited")
-    return 0
+    return 0
