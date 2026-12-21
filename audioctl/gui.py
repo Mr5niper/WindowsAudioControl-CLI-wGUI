@@ -1028,8 +1028,47 @@ class AudioGUI:
             # Re-theme the classic (non-ttk) widgets and force a clean repaint.
             self._apply_widget_theme()
             self._force_full_theme_refresh()
+            self._set_title_bar_dark(mode_l == "dark")
         except Exception:
             _log_exc("Theme apply failed")
+
+    def _set_title_bar_dark(self, dark: bool, window=None):
+        """Ask Windows to draw a window's title bar dark (Windows 10 1809+ / 11). No-op elsewhere.
+        window defaults to the main window; pass a dialog's Toplevel to style it too."""
+        win = window or self.root
+        if os.name != "nt":
+            return
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            user32 = ctypes.windll.user32
+            dwmapi = ctypes.windll.dwmapi
+            user32.GetParent.argtypes = [wintypes.HWND]
+            user32.GetParent.restype = wintypes.HWND
+            user32.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int,
+                                            ctypes.c_int, ctypes.c_int, wintypes.UINT]
+            dwmapi.DwmSetWindowAttribute.argtypes = [wintypes.HWND, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD]
+            dwmapi.DwmSetWindowAttribute.restype = ctypes.c_long
+
+            win.update_idletasks()
+            # Tk's widget id is a child; its parent is the real top-level window
+            hwnd = user32.GetParent(win.winfo_id())
+            if not hwnd:
+                return
+
+            value = ctypes.c_int(1 if dark else 0)
+            # DWMWA_USE_IMMERSIVE_DARK_MODE is 20 on Windows 10 20H1+ and 11, 19 on older Windows 10 builds
+            for attr in (20, 19):
+                if dwmapi.DwmSetWindowAttribute(hwnd, attr, ctypes.byref(value), ctypes.sizeof(value)) == 0:
+                    break
+
+            # Make Windows repaint the frame now (Windows 10 otherwise waits for the next resize/focus change)
+            SWP_NOSIZE, SWP_NOMOVE, SWP_NOZORDER, SWP_NOACTIVATE, SWP_FRAMECHANGED = 0x1, 0x2, 0x4, 0x10, 0x20
+            user32.SetWindowPos(hwnd, None, 0, 0, 0, 0,
+                                SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED)
+        except Exception:
+            _log_exc("Title bar theme failed")
 
     def _apply_widget_theme(self):
         """Re-theme classic tk widgets that ttk styling does not reach."""
@@ -1212,6 +1251,7 @@ class AudioGUI:
             top.configure(bg=colors.get("bg", "#f0f0f0"))
         except Exception:
             pass
+        self._set_title_bar_dark((self.theme or "System").lower() == "dark", top)
 
     def _theme_text(self, txt):
         """Apply the current theme colors to a classic tk.Text widget."""
