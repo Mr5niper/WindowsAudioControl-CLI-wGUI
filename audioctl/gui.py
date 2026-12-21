@@ -695,7 +695,20 @@ class AudioGUI:
         # fully realized, so the bottom status bar is never clipped. adjust_layout
         # sizes from the live required heights, so running it post-theme captures
         # the final top-bar/control metrics on every platform.
-        self.root.after_idle(self.adjust_layout_to_content)
+        self.root.after_idle(self._show_sized_window)
+
+    def _show_sized_window(self):
+        """Size the window to its content, then show it. launch_gui keeps the
+        window hidden until now so it never appears narrow and then widens."""
+        try:
+            self.adjust_layout_to_content()
+        except Exception:
+            _log_exc("initial layout failed")
+        try:
+            self.root.deiconify()
+            self._set_title_bar_dark((self.theme or "System").lower() == "dark")
+        except Exception:
+            _log_exc("initial show failed")
 
     def is_group_row(self, iid):
         return iid not in self.item_to_device
@@ -3182,6 +3195,8 @@ def launch_gui():
     _log("launch_gui: creating Tk root")
     _minimize_console_window_best_effort()
     root = tk.Tk()
+    # Stay hidden until AudioGUI has sized the window (see _show_sized_window).
+    root.withdraw()
     try:
         if sys.platform.startswith("win"):
             # Use 'default=' to apply the icon to the entire application instance,
