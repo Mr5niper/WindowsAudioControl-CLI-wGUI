@@ -137,6 +137,9 @@ def _init_policyconfig_fx_defs_once():
                 ("uiVal", ctypes.c_ushort),
                 ("ulVal", ctypes.c_ulong),
                 ("pwszVal", ctypes.c_wchar_p),
+                # Full PROPVARIANT size (24 bytes on x64): Windows copies a whole
+                # PROPVARIANT into the [out] buffer.
+                ("_pad", ctypes.c_ubyte * 16),
             ]
         class PROPVARIANT(ctypes.Structure):
             _anonymous_ = ("data",)
@@ -163,6 +166,10 @@ def _init_policyconfig_fx_defs_once():
                       (['in'], wintypes.LPCWSTR, 'wszDeviceId'),
                       (['in'], wintypes.BOOL, 'bDefault'),
                       (['out'], POINTER(ctypes.c_void_p), 'ppFormat')),
+            # ResetDeviceFormat must be declared even though it is unused: without it
+            # every later method is called through the wrong vtable slot.
+            COMMETHOD([], HRESULT, 'ResetDeviceFormat',
+                      (['in'], wintypes.LPCWSTR, 'wszDeviceId')),
             COMMETHOD([], HRESULT, 'SetDeviceFormat',
                       (['in'], wintypes.LPCWSTR, 'wszDeviceId'),
                       (['in'], ctypes.c_void_p, 'pEndpointFormat'),
@@ -253,8 +260,11 @@ def _extract_endpoint_guid_from_device_id(device_id: str):
 
 def set_listen_to_device_ps(capture_device_id, enable, render_device_id=None):
     """
-    Enable/disable 'Listen to this device' using IPropertyStore for the enable flag
-    and the registry for the playback target (HKLM write requires Admin).
+    Enable/disable 'Listen to this device'.
+    Both values are first written through IPolicyConfig::SetPropertyValue, the call the
+    Sound control panel uses, so Windows announces the change and an open Listen tab
+    updates. If that call fails, the older paths run as before: IPropertyStore for the
+    enable flag and the registry for the playback target (HKLM write requires Admin).
     Key details:
       - The "Listen enabled" checkbox is stored as a PropertyStore boolean:
           PROPERTYKEY fmtid "{24dbb0fc-9311-4b3d-9cf0-18ff155639d4}", pid 1
@@ -317,34 +327,45 @@ def set_listen_to_device_ps(capture_device_id, enable, render_device_id=None):
         PKEY_LISTEN_ENABLE = PROPERTYKEY(GUID("{24dbb0fc-9311-4b3d-9cf0-18ff155639d4}"), 1)
         pv_enable = None
         try:
+            live_enable_ok = _policy_config_set_value(
+                capture_device_id, False, _LISTEN_FMTID, 1,
+                (_LIVE_VT_BOOL, b"\xff\xff" if enable else b"\x00\x00"))
             pv_enable = _pv_from_bool_local(bool(enable))
             # GC guard around raw vtable calls:
             # We disable the Python GC to prevent comtypes finalizers (__del__ -> Release)
             # from running while we hold raw COM interface pointers. This is a defensive
             # measure against intermittent access violations.
-            gc_was_enabled = gc.isenabled()
-            if gc_was_enabled:
-                gc.disable()
-            try:
-                enumerator = CoCreateInstance(CLSID_MMDeviceEnumerator, interface=IMMDeviceEnumerator, clsctx=CLSCTX_ALL)
-                dev = enumerator.GetDevice(capture_device_id)
-                ps_unknown = dev.OpenPropertyStore(STGM_WRITE)
-                ps_ptr_val = _raw_ptr(ps_unknown)
-                if not ps_ptr_val:
-                    raise OSError("OpenPropertyStore returned null pointer for IPropertyStore.")
-                ps_iface = ctypes.cast(ctypes.c_void_p(ps_ptr_val), PIPS)
-                hr = ps_iface.contents.lpVtbl.contents.SetValue(ps_iface, byref(PKEY_LISTEN_ENABLE), byref(pv_enable))
-                if hr != 0:
-                    raise OSError(f"IPropertyStore::SetValue(enable) failed: {_hrx(hr)}")
-                hr = ps_iface.contents.lpVtbl.contents.Commit(ps_iface)
-                if hr != 0:
-                    raise OSError(f"IPropertyStore::Commit failed: {_hrx(hr)}")
-            finally:
+            if not live_enable_ok:
+                gc_was_enabled = gc.isenabled()
                 if gc_was_enabled:
-                    gc.enable()
-            # Set playback target via registry (only way that works reliably).
-            # This write is best-effort and may require admin if the driver stores this in HKLM.
+                    gc.disable()
+                # Fallback (live write failed): previous IPropertyStore path, unchanged.
+                try:
+                    enumerator = CoCreateInstance(CLSID_MMDeviceEnumerator, interface=IMMDeviceEnumerator, clsctx=CLSCTX_ALL)
+                    dev = enumerator.GetDevice(capture_device_id)
+                    ps_unknown = dev.OpenPropertyStore(STGM_WRITE)
+                    ps_ptr_val = _raw_ptr(ps_unknown)
+                    if not ps_ptr_val:
+                        raise OSError("OpenPropertyStore returned null pointer for IPropertyStore.")
+                    ps_iface = ctypes.cast(ctypes.c_void_p(ps_ptr_val), PIPS)
+                    hr = ps_iface.contents.lpVtbl.contents.SetValue(ps_iface, byref(PKEY_LISTEN_ENABLE), byref(pv_enable))
+                    if hr != 0:
+                        raise OSError(f"IPropertyStore::SetValue(enable) failed: {_hrx(hr)}")
+                    hr = ps_iface.contents.lpVtbl.contents.Commit(ps_iface)
+                    if hr != 0:
+                        raise OSError(f"IPropertyStore::Commit failed: {_hrx(hr)}")
+                finally:
+                    if gc_was_enabled:
+                        gc.enable()
+            # Set playback target. First through IPolicyConfig (Windows announces the
+            # change); if that fails, via registry as before. The registry write is
+            # best-effort and may require admin if the driver stores this in HKLM.
+            live_target_ok = False
             if render_device_id is not None:
+                live_target_ok = _policy_config_set_value(
+                    capture_device_id, False, _LISTEN_FMTID, 0,
+                    (_LIVE_VT_LPWSTR, render_device_id if render_device_id else ""))
+            if render_device_id is not None and not live_target_ok:
                 guid = _extract_endpoint_guid_from_device_id(capture_device_id)
                 if guid:
                     key_path = rf"SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Capture\{guid}\Properties"
@@ -755,14 +776,17 @@ def _get_property_store_interfaces():
     
     return _PROPERTY_STORE_INTERFACES_CACHE
 
+# Registry value name of PKEY_AudioEndpoint_Disable_SysFx (lowercase).
+_DISABLE_SYSFX_VALUE_NAME = "{1da5d803-d492-4edd-8c23-e0c0ffee7f0e},5"
+
 def _pkey_disable_sysfx():
     # Disable_SysFx is the Windows enhancement switch:
-    # - stored as a property key with pid 2 under fmtid E4870E26-...
+    # - PKEY_AudioEndpoint_Disable_SysFx: fmtid 1DA5D803-..., pid 5 (mmdeviceapi.h)
     # - semantics: 0 => enhancements enabled, 1 => enhancements disabled
     # We use this for diagnostics/discovery. Runtime vendor toggling lives in vendor_db.py.
     IPolicyConfigFx, CLSID_PolicyConfigClient, PROPERTYKEY, PROPVARIANT = _define_policyconfig_fx_interfaces()
-    g = _guid_from_parts("E4870E26", "-3CC5-4CD2-", "BA46-", "CA0A9A70ED04")
-    return PROPERTYKEY(GUID(g), wintypes.DWORD(2))
+    g = _guid_from_parts("1DA5D803", "-D492-4EDD-", "8C23-", "E0C0FFEE7F0E")
+    return PROPERTYKEY(GUID(g), wintypes.DWORD(5))
 
 def _parse_boolish_from_propvariant(pv):
     # Helper to interpret PROPVARIANT values as a simple 0/1 integer where possible.
@@ -847,7 +871,7 @@ def _get_enhancements_status_com(device_id):
             for bfx in (True, False):
                 pv = PROPVARIANT()
                 try:
-                    pc.GetPropertyValue(device_id, bfx, byref(pkey), byref(pv))
+                    pv = pc.GetPropertyValue(device_id, bfx, byref(pkey))  # comtypes returns the [out] PROPVARIANT
                     raw = _parse_boolish_from_propvariant(pv)  # Disable_SysFx: 0=enh on, 1=off
                     if raw is None:
                         continue
@@ -879,7 +903,7 @@ def _set_enhancements_com(device_id, enable):
                     pv = PROPVARIANT()
                     # Read current (to get correct VT), ignore errors
                     try:
-                        pc.GetPropertyValue(device_id, bfx, byref(pkey), byref(pv))
+                        pv = pc.GetPropertyValue(device_id, bfx, byref(pkey))  # comtypes returns the [out] PROPVARIANT
                     except Exception:
                         pass
                     if not _set_boolish_in_propvariant(pv, desired_disable):
@@ -903,12 +927,12 @@ def _read_enhancements_from_registry(device_id):
     We scan both hives and both subkeys because drivers differ:
       - HKCU vs HKLM (per-user vs per-machine)
       - FxProperties vs Properties (driver-dependent layout)
-    Prefers ",2" if present (common pid for Disable_SysFx).
+    Reads the exact Disable_SysFx value name ({1da5d803-...},5).
     """
     guid = _extract_endpoint_guid_from_device_id(device_id)
     if not guid:
         return None
-    fmtid = "{e4870e26-3cc5-4cd2-ba46-ca0a9a70ed04}".lower()
+    sysfx_name = _DISABLE_SYSFX_VALUE_NAME
     
     def _parse_bool_from_reg(val, typ):
         # Registry type variance:
@@ -965,17 +989,14 @@ def _read_enhancements_from_registry(device_id):
                         except OSError:
                             break
                         nl = name.lower()
-                        if not nl.startswith(fmtid):
+                        if nl != sysfx_name:
                             continue
                         parsed = _parse_bool_from_reg(val, typ)
                         if parsed is None:
                             continue
-                        if nl.endswith(",2"):
-                            preferred = parsed
-                            found_preferred = True
-                            break
-                        if fallback_any is None:
-                            fallback_any = parsed
+                        preferred = parsed
+                        found_preferred = True
+                        break
                 finally:
                     try:
                         winreg.CloseKey(key)
@@ -1004,8 +1025,8 @@ def _set_enhancements_registry(device_id, enable, prefer_hklm=False):
     guid = _extract_endpoint_guid_from_device_id(device_id)
     if not guid:
         return False
-    # Value name: Disable_SysFx pid 2
-    name = "{e4870e26-3cc5-4cd2-ba46-ca0a9a70ed04},2"
+    # Value name: Disable_SysFx ({1da5d803-...},5)
+    name = _DISABLE_SYSFX_VALUE_NAME
     desired_disable = 0 if enable else 1
     # Decide hive order
     hive_order = [
@@ -1186,19 +1207,19 @@ def _diff_mmdevices_lists(before_list, after_list):
     changed = []
     flips = []
     hits = []
-    guid_disable = "{e4870e26-3cc5-4cd2-ba46-ca0a9a70ed04}"
+    sysfx_name = _DISABLE_SYSFX_VALUE_NAME
     for k in sorted(all_keys):
         a = idxA.get(k)
         b = idxB.get(k)
         
         if a is None:
             added.append(b)
-            if str(b.get("name", "")).lower().startswith(guid_disable):
+            if str(b.get("name", "")).lower() == sysfx_name:
                 hits.append(b)
             continue
         if b is None:
             removed.append(a)
-            if str(a.get("name", "")).lower().startswith(guid_disable):
+            if str(a.get("name", "")).lower() == sysfx_name:
                 hits.append(a)
             continue
             
@@ -1228,7 +1249,7 @@ def _diff_mmdevices_lists(before_list, after_list):
             except Exception:
                 pass
             
-            if str(a.get("name", "")).lower().startswith(guid_disable) or str(b.get("name","")).lower().startswith(guid_disable):
+            if str(a.get("name", "")).lower() == sysfx_name or str(b.get("name","")).lower() == sysfx_name:
                 hits.append(b)
         except Exception:
             continue
@@ -1260,7 +1281,7 @@ def _get_enhancements_status_propstore(device_id):
             PIPS = interfaces["PIPS"]
             HRESULT_T = interfaces["HRESULT_T"]
             # Prepare structures and result holder outside the GC-guarded block
-            pkey = PROPERTYKEY(GUID("{E4870E26-3CC5-4CD2-BA46-CA0A9A70ED04}"), wintypes.DWORD(2))
+            pkey = PROPERTYKEY(GUID("{1DA5D803-D492-4EDD-8C23-E0C0FFEE7F0E}"), wintypes.DWORD(5))
             pv = PROPVARIANT()
             result = None
             gc_was_enabled = gc.isenabled()
@@ -1321,7 +1342,7 @@ def _set_enhancements_propstore(device_id, enable):
             PROPERTYKEY = interfaces["PROPERTYKEY"]
             PIPS = interfaces["PIPS"]
             HRESULT_T = interfaces["HRESULT_T"]
-            pkey = PROPERTYKEY(GUID("{E4870E26-3CC5-4CD2-BA46-CA0A9A70ED04}"), wintypes.DWORD(2))
+            pkey = PROPERTYKEY(GUID("{1DA5D803-D492-4EDD-8C23-E0C0FFEE7F0E}"), wintypes.DWORD(5))
             desired_disable = 0 if enable else 1
             pv = PROPVARIANT()
             ok = False
@@ -1425,7 +1446,7 @@ def _collect_sysfx_snapshot(device_id):
                     pv = PROPVARIANT()
                     rec = {}
                     try:
-                        pc.GetPropertyValue(device_id, bfx, byref(pkey), byref(pv))
+                        pv = pc.GetPropertyValue(device_id, bfx, byref(pkey))  # comtypes returns the [out] PROPVARIANT
                         raw = _parse_boolish_from_propvariant(pv)  # Disable_SysFx: 0=enh on, 1=off
                         rec["rawDisable"] = raw
                         rec["enhEnabled"] = (False if raw == 1 else True) if raw is not None else None
@@ -1491,7 +1512,7 @@ def _generate_enh_discovery_report(target, snapA, snapB, diffs):
     lines.append(f"  DWORD flips (0<->1): {len(diffs.get('dword_flips', []))}")
     lines.append("")
     # Highlight Disable_SysFx entries if present
-    ds_hits = [e for e in diffs.get("changed", []) if str(e.get('name','')).lower().startswith("{e4870e26-3cc5-4cd2-ba46-ca0a9a70ed04}")]
+    ds_hits = [e for e in diffs.get("changed", []) if str(e.get('name','')).lower() == _DISABLE_SYSFX_VALUE_NAME]
     if ds_hits:
         lines.append("Disable_SysFx registry entries that changed:")
         for e in ds_hits:
@@ -2298,4 +2319,45 @@ def _push_endpoint_property_live(device_id, flow, subkey, value_name, reg_type, 
         return ok
     except Exception as e:
         _dbg(f"live write error: {e}")
+        return False
+
+_LISTEN_FMTID = "{24dbb0fc-9311-4b3d-9cf0-18ff155639d4}"
+
+def _policy_config_set_value(device_id, bfx_store, fmtid, pid, enc):
+    """
+    Set one endpoint property through IPolicyConfig::SetPropertyValue.
+    enc is (vt, payload) as produced by _live_encode. Returns True on S_OK.
+    Never raises; callers fall back to their older write path on False.
+    """
+    import gc
+    try:
+        d = _live_defs()
+        pkey = d["PROPERTYKEY"](GUID(fmtid), wintypes.DWORD(int(pid)))
+        keep = []
+        with _com_context():
+            gc_was_enabled = gc.isenabled()
+            if gc_was_enabled:
+                gc.disable()
+            iface = None
+            try:
+                punk = CoCreateInstance(GUID(_LIVE_CLSID_POLICY_CONFIG), interface=IUnknown, clsctx=CLSCTX_ALL)
+                punk_val = ctypes.cast(punk, ctypes.c_void_p).value
+                out = ctypes.c_void_p()
+                iid = GUID(_LIVE_IID_POLICY_CONFIG)
+                hr = d["QueryInterface"](_live_vtbl(punk_val)[0])(punk_val, byref(iid), byref(out))
+                if hr != 0 or not out.value:
+                    _dbg(f"IPolicyConfig QI failed hr=0x{hr & 0xFFFFFFFF:08X}")
+                    return False
+                iface = out.value
+                pv = d["PV"]()
+                _live_fill_pv(pv, enc, keep)
+                hr = d["PC_Set"](_live_vtbl(iface)[12])(iface, device_id, bool(bfx_store), byref(pkey), byref(pv))
+                _dbg(f"IPolicyConfig.SetPropertyValue {fmtid},{pid} bFxStore={bool(bfx_store)} hr=0x{hr & 0xFFFFFFFF:08X}")
+                return hr == 0
+            finally:
+                _live_release(iface)
+                if gc_was_enabled:
+                    gc.enable()
+    except Exception as e:
+        _dbg(f"IPolicyConfig.SetPropertyValue error: {e}")
         return False
