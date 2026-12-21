@@ -947,7 +947,7 @@ def cmd_enhancements(args):
     enable = True if args.enable else False
     # Runtime policy: vendor-only. If we don't have a learned/known vendor method,
     # we do not attempt Windows Disable_SysFx toggles here (those exist for diagnostics/learn).
-    if not _enhancements_supported(target["id"], target["flow"]):
+    if not _enhancements_supported(target["id"], target["flow"], ini_path=getattr(args, "vendor_ini", None)):
         print("ERROR: No vendor toggle available for this device. Use --learn to teach a vendor method.", file=sys.stderr)
         return 1
     ok, verified_by, state = _apply_enhancements(
@@ -1088,13 +1088,13 @@ def cmd_get_device_state(args):
     # If no vendor toggle is known for this device yet, skip vendor lookups.
     has_vendor = False
     try:
-        has_vendor = _enhancements_supported(dev_id, flow)
+        has_vendor = _enhancements_supported(dev_id, flow, ini_path=ini_path)
     except Exception:
         has_vendor = False
     # Enhancements (vendor-only, fast)
     if has_vendor:
         try:
-            enh_enabled = _fast_get_enhancements_state(dev_id, flow)
+            enh_enabled = _fast_get_enhancements_state(dev_id, flow, ini_path=ini_path)
         except Exception:
             enh_enabled = None
         if enh_enabled is None:
@@ -1427,7 +1427,7 @@ def build_parser():
     p_gds.add_argument("--flow", choices=["Render", "Capture"], help="Optional filter to disambiguate")
     p_gds.add_argument("--index", type=int, help="GUI-order index among matches")
     p_gds.add_argument("--regex", action="store_true", help="Treat name filters as regular expressions")
-    p_gds.add_argument("--vendor-ini", help="Optional vendor INI path for FX lookup")
+    p_gds.add_argument("--vendor-ini", help="Optional vendor INI path for Enhancements and FX lookup")
     p_gds.set_defaults(func=cmd_get_device_state)
     # --- diagnostics ---
     p_dx = sub.add_parser(

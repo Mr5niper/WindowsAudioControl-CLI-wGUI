@@ -1437,12 +1437,13 @@ def _fast_read_vendor_entry_state(entry, device_id, flow):
         return None
     except Exception:
         return None
-def _fast_get_enhancements_state(device_id, flow):
+def _fast_get_enhancements_state(device_id, flow, ini_path=None):
     """
     FAST state for MAIN enhancement: find the matching MAIN entry for this device and probe it.
+    ini_path: INI to use (e.g. from --vendor-ini); None means the default INI.
     Returns True/False/None.
     """
-    e = _find_first_vendor_entry(device_id, flow, ini_path=_vendor_ini_default_path())
+    e = _find_first_vendor_entry(device_id, flow, ini_path=(ini_path or _vendor_ini_default_path()))
     if not e:
         return None
     return _fast_read_vendor_entry_state(e, device_id, flow)
@@ -2620,16 +2621,17 @@ def _apply_enhancements(device_id, flow, enable, prefer_hklm=False, allow_univer
         return False, "no-vendor-method", st
     except Exception:
         return False, "no-vendor-method", None
-def _enhancements_supported(device_id, flow):
+def _enhancements_supported(device_id, flow, ini_path=None):
     """
     Returns True if any vendor entry applies:
       - INI vendors only, per-device.
     Returns False otherwise. No Windows checks.
     This is a membership check used by CLI/GUI to decide if a device has a learned vendor method.
+    ini_path: INI to use (e.g. from --vendor-ini); None means the default INI.
     """
     # Registry-truth support check: supported iff some MAIN entry signature matches NOW.
     try:
-        e = _find_first_vendor_entry(device_id, flow, ini_path=_vendor_ini_default_path())
+        e = _find_first_vendor_entry(device_id, flow, ini_path=(ini_path or _vendor_ini_default_path()))
         return bool(e)
     except Exception:
         return False
