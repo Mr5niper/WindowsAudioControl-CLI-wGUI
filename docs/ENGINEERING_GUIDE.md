@@ -15,7 +15,8 @@ This file focuses on how the program is built, how it works internally, where it
 ### 1.1 Python version
 - Development/build is pinned to **Python 3.13.12**.
 - `BUILD_EXE.bat` performs a hard preflight check:
-  - build fails if `python --version` is not exactly `3.13.12`.
+  - Python is resolved through the `py -3.13` launcher (not the `python` on PATH).
+  - build fails if that interpreter is not exactly `3.13.12`.
 
 ### 1.2 PyInstaller is required
 This project is shipped/tested as a **frozen EXE**. Source-mode runs exist for development parity, but the supported artifact is:
@@ -72,11 +73,12 @@ Logic is strictly partitioned to prevent COM threading deadlock and maintain JSO
     *   **Crucial:** Handles Windows quoting rules and regex-based escaping of `{GUID}` tokens to ensure commands are copy/paste safe in both CMD and PowerShell (Issue #36).
 
 * **audioctl/devices.py**
-    This file contains the low-level `pycaw`, `comtypes`, and `PropertyStore` operations required to manipulate volume, mute, and "Listen to" states.
+    This file contains the low-level `pycaw`, `comtypes`, `IPolicyConfig` and `PropertyStore` operations required to manipulate volume, mute, and "Listen to" states.
     *   **Stability:** Implements per-operation `_com_context()` and interface definition caching.
+    *   **Live writes:** `_push_endpoint_property_live()` and `_policy_config_set_value()` send endpoint property changes through the Windows audio APIs so the audio engine and the Sound control panel see them (section 6.5).
 
 * **audioctl/vendor_db.py**
-    This module handles the `vendor_toggles.ini` database lifecycle and executes direct registry writes for vendor-specific audio enhancement FX.
+    This module handles the `vendor_toggles.ini` database lifecycle and applies learned enhancement/FX toggles: each value goes through the Windows audio API first (via `devices.py`), then the registry write runs as before.
 
 * **audioctl/compat.py**
     This bootstrap shim sets the required COM threading models and must be imported before any audio libraries are loaded to prevent PyInstaller crashes.
@@ -134,7 +136,7 @@ Commands that accept `--index` use this same ordering to disambiguate. This is w
 ### 4.1 How device list is built
 On Refresh:
 1. GUI runs:
-   - `audioctl list --json` (plus `--all` if enabled)
+   - `audioctl list --json` (the GUI shows active devices only; the "Show disabled/disconnected" toggle was removed in v1.5.0.0, so `--all` is never added)
 2. GUI splits devices by `flow` into:
    - Render group
    - Capture group
@@ -205,10 +207,10 @@ The GUI contains a `ScrolledText` widget docked at the bottom.
 - **Thread Safety:** The Tee writes to the original stream (console) immediately, but queues writes to the Tkinter widget via `root.after_idle`. This prevents threading violations in Tkinter.
 - **Context Menu:** The console has a specialized Right-Click menu ("Copy") that only appears/enables when text is actually selected.
 
-### 4.9 Console Window Management (Auto-Minimize)
+### 4.9 Console Window Management (Auto-Hide)
 When built as a console app (to support CLI usage), Windows spawns a cmd window.
 - **Behavior:** `gui.py` calls `_minimize_console_window_best_effort` on launch.
-- **Mechanism:** It uses `GetConsoleWindow` and `ShowWindow(hwnd, SW_MINIMIZE)`.
+- **Mechanism:** It uses `GetConsoleWindow` and `ShowWindow(hwnd, SW_HIDE)` (changed from `SW_MINIMIZE` in v1.5.3.0, which left a small floating block on the desktop).
 - **Goal:** Keep the process alive (for CLI/logging) but hide the visual clutter from the user unless they explicitly look for it.
 
 ---
@@ -233,23 +235,33 @@ Rules:
 
 ### 5.3 Raw PropertyStore vtable calls must be GC-guarded
 Several operations use raw COM vtables via ctypes for stability and layout control:
-- Listen enable flag read/write
+- Listen enable flag read (and the fallback write)
 - Disable_SysFx PropertyStore read/write
 - Friendly name fallback reads
+- Live property writes through `IPolicyConfig` and `IAudioSystemEffectsPropertyStore`
 
 These operations:
 - temporarily disable the Python GC while raw pointers are in use
 - clear PROPVARIANTs using `PropVariantClear`
+- release every raw interface pointer they obtain
 
 If you touch these paths:
 - keep the GC guard pattern
 - keep interface definitions cached (see below)
+- **any locally defined PROPVARIANT must be full size** (24 bytes on x64, 16 on x86). Windows copies a whole PROPVARIANT into the caller's buffer, so a smaller struct is overrun on every read. comtypes 1.4.x has no `PROPVARIANT`, so the local fallback definitions are the ones actually used.
+
+### 5.3.1 Hand-written COM definitions must match the SDK
+`IPolicyConfig` and `IAudioSystemEffectsPropertyStore` are not wrapped by comtypes/pycaw in a usable form. Check every local definition against the Windows SDK headers (`mmdeviceapi.h`) or a probe before relying on it:
+- `IPolicyConfig` (Win7+ layout, IID `{F8679F50-...}`) has `ResetDeviceFormat` after `GetDeviceFormat`. `GetPropertyValue` is vtable slot 11 and `SetPropertyValue` slot 12, both with a `BOOL bFxStore` argument (TRUE = `FxProperties`, FALSE = `Properties`).
+- pycaw's `IPolicyConfig` omits `bFxStore`; it is only safe for `SetDefaultEndpoint`.
+- comtypes returns `[out]` parameters; do not pass them explicitly.
 
 ### 5.4 Interface definition caching is mandatory
 `devices.py` caches:
 - PolicyConfigFx interface definitions
 - PropertyStore interface bundle (`_PROPERTY_STORE_INTERFACES_CACHE`)
 - PolicyConfig fallback interface definitions
+- Live-write vtable prototypes (`_LIVE_DEFS`, via `_live_defs()`)
 
 The reason is not micro-optimization; it is crash prevention:
 - repeatedly defining ctypes function prototypes and comtypes interfaces can trigger GC/finalizers at unsafe times in frozen builds.
@@ -281,18 +293,23 @@ Drivers may store toggles under either:
 - nested plugin keys under FxProperties
 
 ### 6.3 Listen toggle touchpoints
-- Enable flag: PropertyStore key `{24dbb0fc-9311-4b3d-9cf0-18ff155639d4}`, pid `1`
-- Playback routing target: registry value name `{24dbb0fc-...},0` under **HKLM Capture ... Properties**
+- Enable flag: property key `{24dbb0fc-9311-4b3d-9cf0-18ff155639d4},1` (`VT_BOOL`)
+- Playback routing target: property key `{24dbb0fc-...},0` (`VT_LPWSTR`), stored under **HKLM Capture ... Properties**
   - empty string means “Default Playback Device”
-  - may require Admin
+- Both are written through `IPolicyConfig::SetPropertyValue` (bFxStore = FALSE), so an open Listen tab in the Sound control panel updates live and no Admin rights are needed.
+- If that call fails, the older paths run: `IPropertyStore::SetValue` + `Commit` for the enable flag, and a direct HKLM registry write for the target (may require Admin).
 
 ### 6.4 Disable_SysFx (diagnostic tooling)
-- PROPERTYKEY fmtid `{E4870E26-3CC5-4CD2-BA46-CA0A9A70ED04}`, pid `2`
+- `PKEY_AudioEndpoint_Disable_SysFx`: fmtid `{1DA5D803-D492-4EDD-8C23-E0C0FFEE7F0E}`, pid `5` (from `mmdeviceapi.h`); stored under `FxProperties`
 - Semantics: 0 enhancements ON, 1 enhancements OFF
+- Other endpoint properties share this fmtid (e.g. pid 0 = FormFactor), so match the exact value name `{1da5d803-...},5`, never the fmtid prefix.
 
-In v1.5.x.x:
-- used for diagnostics/discovery/learn tooling
-- **not** used as runtime toggle mechanism (runtime is vendor-only)
+Runtime toggling does not use these diagnostic helpers. It applies the learned vendor entry; when that entry is Disable_SysFx itself, the value is pushed through `IPolicyConfig` like any other learned value (6.5).
+
+### 6.5 Why registry writes alone do not change audio
+The AudioEndpointBuilder service caches endpoint properties, and the audio engine reloads APOs only when a change arrives through the property APIs. A direct registry write changes the stored value (so a registry readback "verifies") but the audio and any open Sound control panel window stay unchanged. Every toggle therefore goes through the Windows API first; see `VENDOR_TOGGLES.md` section 5 for the routing table and skip rules.
+
+When verifying a toggle, measure the audio (e.g. an analyzer) or read through the Windows API; a readback of your own registry write proves nothing.
 
 ---
 
@@ -306,6 +323,10 @@ For MAIN enhancements toggling:
 
 This behavior lives in:
 - `vendor_db._apply_enhancements()`
+
+"Vendor-only" means a learned INI entry is required. The write itself goes through the Windows API first and then the registry (`_set_vendor_entry_state()` / `_perform_multi_writes()`).
+
+Registry writes follow the `hives` order stored in the INI entry. `--prefer-hklm` only applies to `--learn-fx`, where it records HKLM before HKCU in the new rule. `--enable/--disable` no longer pass it on (it never had an effect there); it is still accepted on the command line so existing scripts do not break.
 
 ### 7.2 “Registry truth” applicability (critical v1.5 behavior)
 MAIN selection is based on signature match:
@@ -432,7 +453,16 @@ Debug:
 - increase quick probe timeout only if you accept UI lag
 - confirm device ID stability and that you’re querying the correct flow
 
-### 10.4 “Enhancements shows enabled when unknown”
+### 10.4 Check box / state changes but the audio does not
+Likely cause:
+- the value was written to the registry only; the Windows API write was skipped or failed
+
+Debug:
+- run with `AUDIOCTL_DEBUG=1` and read the `live write` lines in `audioctl_gui.log` (`VENDOR_TOGGLES.md` 5.2)
+- `skipped (value not in registry)`: toggle the setting once in the Windows UI so the driver creates the value, then retry
+- confirm with an audio measurement, not a registry readback
+
+### 10.5 “Enhancements shows enabled when unknown”
 This is an intentional UI policy in `get-device-state`/`get-enhancements`:
 - if a vendor method exists but read is inconclusive, default-assume enabled (`true`)
 

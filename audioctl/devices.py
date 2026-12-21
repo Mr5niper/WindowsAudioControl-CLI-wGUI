@@ -710,6 +710,10 @@ def _get_property_store_interfaces():
                 ("punkVal", ctypes.c_void_p),
                 ("ulVal", ctypes.c_ulong),
                 ("uhVal", ctypes.c_ulonglong),
+                # Full PROPVARIANT size (24 bytes on x64, 16 on x86): GetValue copies a
+                # whole PROPVARIANT into the caller's buffer, so a smaller struct is
+                # overrun on every read.
+                ("_pad", ctypes.c_ubyte * 16),
             ]
         class PROPVARIANT(ctypes.Structure):
             _anonymous_ = ("data",)
