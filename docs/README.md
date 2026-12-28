@@ -719,8 +719,7 @@ Use `.\audioctl.exe wait` to block until a device becomes active (appears) or un
     <img width="98" height="130" alt="image" src="https://github.com/user-attachments/assets/46adf78b-c222-4aaa-8e5d-0bd5bcc5b9bb" />
   <br>
   
-<img width="1980" height="754" alt="image" src="https://github.com/user-attachments/assets/c206ea76-0efe-4e95-9b63-e76385ca0f3d" />
-
+<img width="1350" height="510" alt="image" src="https://github.com/user-attachments/assets/389614d1-847f-492b-8fed-1e1d4eeffa20" />
 
 <br>
 
@@ -729,7 +728,8 @@ Use `.\audioctl.exe wait` to block until a device becomes active (appears) or un
 - **Right-click** or **double-click** a device for actions:
 &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;<br>
 &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;<br>
-&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;<img width="356" height="237" alt="image" src="https://github.com/user-attachments/assets/460f6740-1eac-4f92-8afe-db89675661f8" />
+&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;
+&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;<img width="288" height="209" alt="image" src="https://github.com/user-attachments/assets/900e6851-8979-456b-be33-9267dde86675" />
 &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;<br>
 
   - **“Set as Default (all roles)”**
@@ -737,7 +737,7 @@ Use `.\audioctl.exe wait` to block until a device becomes active (appears) or un
   - “Set Volume…”
     - Opens a volume control dialog to precisely adjust the device’s output or input level.
     <br>
-    <img width="218" height="146" alt="image" src="https://github.com/user-attachments/assets/b58c8b9e-df50-411a-ae13-d341d61ce332" />
+    <img width="472" height="147" alt="image" src="https://github.com/user-attachments/assets/5b3a385a-98da-4810-80cd-06ec1cbebbdf" />
     <br>
   - **“Mute” / “Unmute”**
     - Switch the device between muted and active audio states.
@@ -747,27 +747,28 @@ Use `.\audioctl.exe wait` to block until a device becomes active (appears) or un
     - Turn vendor-provided audio enhancements on or off when a known enhancement toggle is available.
   - **“Enhancement Effects”**
     - Individually toggle specific enhancement effects discovered and stored in your **vendor_toggles.ini** file.
-    <img width="642" height="237" alt="image" src="https://github.com/user-attachments/assets/d79cf646-6fb0-43fc-b417-85c88885583e" />
+    <img width="623" height="194" alt="image" src="https://github.com/user-attachments/assets/0b3d0535-98f7-4326-a1f8-2234b935a89d" />
   
   - **“Learn Enhancements”** (discover a vendor DWORD and/or effects for that device)
     - Scan and identify vendor-specific enhancement DWORDs and per-effect settings for the selected device.<br>
-    <img width="346" height="238" alt="image" src="https://github.com/user-attachments/assets/ebb033e9-89fb-4a34-a92a-165d443fdd7a" />
+    <img width="348" height="241" alt="image" src="https://github.com/user-attachments/assets/4a297063-d8b2-4cb3-b361-2e6901024d8b" />
 
 
 ### Print CLI Commands
 - Enable **“Print CLI commands”** in the top bar.  
     
-    <img width="320" height="85" alt="image" src="https://github.com/user-attachments/assets/f062528a-3729-4639-8a35-f593d894da33" />
+    <img width="284" height="76" alt="image" src="https://github.com/user-attachments/assets/a6d78ce9-0f2d-4dc6-a99c-322d7009c5e6" />
+
 
 - Every GUI action will print the equivalent `audioctl.exe` command to the console in blue font
   <br>(useful for learning the CLI and scripting).
 
-    <img width="1602" height="184" alt="image" src="https://github.com/user-attachments/assets/892334e9-6409-4eed-941b-7659fbd010b1" />
+    <img width="1036" height="133" alt="image" src="https://github.com/user-attachments/assets/a4b9b9dc-3aeb-419f-ae85-26468551bdf8" />
 
 
 - Highlight a command, right-click, and copy it directly from the console:
     
-    <img width="820" height="131" alt="image" src="https://github.com/user-attachments/assets/1d64ee6f-7c83-4649-8ee3-b59ba0a880a2" />
+    <img width="1036" height="133" alt="image" src="https://github.com/user-attachments/assets/d23ab555-1e25-40aa-b850-8dd5b1a36fe4" />
 
 ### Refresh Devices
 - Click **"Refresh"** or press `F5`.
