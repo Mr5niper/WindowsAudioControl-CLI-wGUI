@@ -2,7 +2,7 @@
 **Target:** `audioctl/vendor_db.py`  
 **Database:** `vendor_toggles.ini`  
 
-This document explains the internal architecture of the `audioctl` vendor toggle system. Because hardware vendors (Realtek, Waves, AMD, etc.) implement audio enhancements differently—often ignoring standard Windows APIs—`audioctl` relies on a learned database of registry operations to manipulate device states directly.
+This document explains the internal architecture of the `audioctl` vendor toggle system. Because hardware vendors (Realtek, Waves, AMD, Intel, etc.) store audio enhancement settings differently, `audioctl` learns which endpoint properties change when you click a setting in Windows and stores those rules in a database. At runtime it applies a rule through the Windows audio APIs, so the audio engine actually changes, and then writes the registry as before (see section 5).
 
 ---
 
@@ -62,7 +62,8 @@ devices = {5f914d04-dfb5-4161-b879-38318c6a3725}
 ```
 
 *   **`subkey`:** The engine records exactly where the flip occurred (`FxProperties` or `Properties`) and strictly limits runtime reads/writes to that location.
-*   **`hives`:** Determines the write order. `HKCU` is preferred, but `HKLM` is supported (and usually requires Administrator privileges).
+*   **`hives`:** The registry hives written, in the listed order. Every listed hive whose key already exists is written. HKLM registry writes usually require Administrator privileges; the Windows API write (section 5) does not.
+*   **`value_name`:** A Windows property key in `{fmtid},pid` form. `{1da5d803-d492-4edd-8c23-e0c0ffee7f0e},5` is `PKEY_AudioEndpoint_Disable_SysFx`, the Windows "Audio Enhancements" switch (`0` = on, `1` = off).
 
 ---
 
@@ -117,7 +118,38 @@ When a newly connected device (whose GUID is not yet explicitly learned in the I
 
 ---
 
-## 5. Safe Deletion
+## 5. How a Toggle Is Applied (Windows API first, then registry)
+
+A registry write alone changes the stored value but not the audio. The AudioEndpointBuilder service keeps its own copy of the endpoint properties, and the audio engine only reloads its effects (APOs) when a change arrives through the Windows property APIs. A registry-only write therefore shows the new state in `audioctl` while the audio stays the same.
+
+For every MAIN or FX write, `_push_endpoint_property_live()` (in `devices.py`) first sends the value through the same API the Sound control panel uses:
+
+| Learned `subkey` | Windows API used |
+|---|---|
+| `Properties` | `IPolicyConfig::SetPropertyValue` (bFxStore = FALSE) |
+| `FxProperties` | `IPolicyConfig::SetPropertyValue` (bFxStore = TRUE) |
+| `FxProperties\{context}\User`, `\Default`, `\Volatile` | `IAudioSystemEffectsPropertyStore` (Windows 11 build 22000+), then `IPropertyStore::SetValue` + `Commit` |
+
+Then the registry write runs exactly as it did before, and verification reads the registry as before.
+
+Because the change goes through Windows, an open Sound control panel window updates while you watch (for example the Enhancements check box).
+
+### 5.1 When the Windows API write is skipped
+The API write is skipped, and only the registry write runs, when:
+- the value name is not a `{fmtid},pid` property key,
+- the subkey is not one of the forms in the table above,
+- the value does not exist in the registry yet (the driver has not created it),
+- the value type cannot be encoded safely (only `REG_DWORD`, `REG_SZ`, and `REG_BINARY` holding a `VT_BOOL`, `VT_I2`, `VT_UI2`, `VT_I4` or `VT_UI4` are supported),
+- the value Windows reports right now does not encode exactly like the current registry value. This check confirms the encoding before anything is written.
+
+### 5.2 Checking what happened
+Run with `AUDIOCTL_DEBUG=1` and look for `live write` lines in `audioctl_gui.log`:
+- `live write IPolicyConfig.SetPropertyValue(...) ... hr=0x00000000` means Windows accepted the change.
+- `live write skipped (...)` gives the reason only the registry was written.
+
+---
+
+## 6. Safe Deletion
 
 Because FX rules are bucketed and shared across multiple devices, the CLI command `--delete-fx` does **not** blindly delete the INI section. 
 
@@ -128,6 +160,6 @@ Instead, `_delete_fx_for_guid()` performs a safe unlinking:
 
 ---
 
-## 6. INI File Lifecycle
+## 7. INI File Lifecycle
 
 The database is parsed via Python's `configparser` and cached in memory using a `(path, mtime)` tuple. This allows the GUI to rapidly poll device states using `_fast_read_vendor_entry_state()` without triggering disk I/O on every tick, while instantly reloading if a manual edit or Learn command modifies the file.

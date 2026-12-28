@@ -10,7 +10,7 @@ Download: https://www.python.org/downloads/release/python-31312/
     *   The script resolves Python 3.13 through the `py -3.13` launcher and verifies it matches `3.13.12`. This works even when a different Python version (e.g. 2.7) owns PATH.
     *   If the correct version is not found, it will pause and provide the download link.
 3.  Wait for the process to complete.
-    *   It will automatically create a temporary virtual environment (`venv`), install `requirements.txt`, and run PyInstaller.
+    *   It will create a virtual environment in `.\venv` (or reuse it if it already exists), install `requirements.txt`, and run PyInstaller.
 4.  Locate your new executable in the **`dist`** folder.
 
 # Manual Build Process (Windows, PowerShell): Create venv, install requirements, build EXE
@@ -22,9 +22,9 @@ Download: https://www.python.org/downloads/release/python-31312/
 2) Navigate to the project folder,
    <BR>*example:* `cd "C:\path\to\Audio_Control"`
 
-4) Create a virtual environment
+3) Create a virtual environment
 ```powershell
-py -3 -m venv .\venv
+py -3.13 -m venv .\venv
 ```
 4) Activate the virtual environment
 ```powershell

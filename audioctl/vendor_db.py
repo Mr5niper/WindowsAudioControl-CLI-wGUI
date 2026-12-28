@@ -36,6 +36,7 @@ from .devices import (
     _diff_mmdevices_lists,
     _short_settle,
     _dump_mmdevices_all_values,
+    _push_endpoint_property_live,
 )
 # --- Helpers for multi-write FX entries ---
 # Registry encoding helpers:
@@ -883,6 +884,10 @@ def _set_vendor_entry_state(entry, device_id, flow, enable):
     if not base:
         return False
     desired = entry["enable"] if enable else entry["disable"]
+    # Push the value through the Windows audio APIs first so the audio service and
+    # effects actually change; the registry write below then runs as before.
+    _push_endpoint_property_live(device_id, flow, subkey, entry["value_name"], winreg.REG_DWORD, int(desired),
+                                 hives=(entry.get("hives") or ["HKCU", "HKLM"]))
     ok = False
     for h in (entry.get("hives") or ["HKCU", "HKLM"]):
         hive = winreg.HKEY_LOCAL_MACHINE if h.upper() == "HKLM" else winreg.HKEY_CURRENT_USER
@@ -1432,12 +1437,13 @@ def _fast_read_vendor_entry_state(entry, device_id, flow):
         return None
     except Exception:
         return None
-def _fast_get_enhancements_state(device_id, flow):
+def _fast_get_enhancements_state(device_id, flow, ini_path=None):
     """
     FAST state for MAIN enhancement: find the matching MAIN entry for this device and probe it.
+    ini_path: INI to use (e.g. from --vendor-ini); None means the default INI.
     Returns True/False/None.
     """
-    e = _find_first_vendor_entry(device_id, flow, ini_path=_vendor_ini_default_path())
+    e = _find_first_vendor_entry(device_id, flow, ini_path=(ini_path or _vendor_ini_default_path()))
     if not e:
         return None
     return _fast_read_vendor_entry_state(e, device_id, flow)
@@ -2043,6 +2049,7 @@ def _perform_multi_writes(entry, device_id, flow, enable):
         if best_writes is not None:
             writes_to_apply = best_writes
 
+    live_done = set()
     for w in writes_to_apply:
         subk = (w.get("subkey") or "").strip()
         name = (w.get("name") or "").strip().lower()
@@ -2070,7 +2077,15 @@ def _perform_multi_writes(entry, device_id, flow, enable):
         except Exception:
             ok_all = False
             continue
-            
+
+        # Push the value through the Windows audio APIs first (once per property) so
+        # the audio service and effects actually change; the registry write below
+        # then runs as before.
+        live_key = (subk.lower(), name)
+        if live_key not in live_done:
+            live_done.add(live_key)
+            _push_endpoint_property_live(device_id, flow, subk, name, typ, data, hives=[hive_name or "HKCU"])
+
         try:
             # Registry Truth: Only open and modify existing keys. Never invent them.
             with winreg.OpenKey(hive, base, 0, winreg.KEY_SET_VALUE) as key:
@@ -2606,16 +2621,17 @@ def _apply_enhancements(device_id, flow, enable, prefer_hklm=False, allow_univer
         return False, "no-vendor-method", st
     except Exception:
         return False, "no-vendor-method", None
-def _enhancements_supported(device_id, flow):
+def _enhancements_supported(device_id, flow, ini_path=None):
     """
     Returns True if any vendor entry applies:
       - INI vendors only, per-device.
     Returns False otherwise. No Windows checks.
     This is a membership check used by CLI/GUI to decide if a device has a learned vendor method.
+    ini_path: INI to use (e.g. from --vendor-ini); None means the default INI.
     """
     # Registry-truth support check: supported iff some MAIN entry signature matches NOW.
     try:
-        e = _find_first_vendor_entry(device_id, flow, ini_path=_vendor_ini_default_path())
+        e = _find_first_vendor_entry(device_id, flow, ini_path=(ini_path or _vendor_ini_default_path()))
         return bool(e)
     except Exception:
         return False
