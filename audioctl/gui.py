@@ -930,7 +930,7 @@ class AudioGUI:
                 "console_cli": "#6aa2ff",
                 "console_sel_bg": "#3d5a80",
                 "console_sel_fg": "#ffffff",
-                "status_bg": "#2b2d31",
+                "status_bg": "#2f3136",
                 "tooltip_bg": "#3a3d41",
                 "tooltip_fg": "#f1f1f1",
                 "tooltip_bd": "#5a5f66",
