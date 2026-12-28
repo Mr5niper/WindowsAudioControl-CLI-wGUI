@@ -589,7 +589,7 @@ class AudioGUI:
     def __init__(self, root):
         self.root = root
         _msgbox.gui = self
-        self.root.title("Mr5niper's Audio Control  v1.5.5.0  06-04-2026")
+        self.root.title("Mr5niper's Audio Control  v1.5.6.0  12-28-2026")
         # Style and theme
         style = ttk.Style(self.root)
         self.style = style

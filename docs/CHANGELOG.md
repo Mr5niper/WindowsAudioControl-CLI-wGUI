@@ -1,5 +1,5 @@
 # AUDIOCTL.PY CHANGELOG
-## Unreleased
+## v1.5.6.0 - [current]
 ### Fixes
 - **Enhancements and FX toggles now change the audio:** Learned toggles were written straight into the MMDevices registry. The AudioEndpointBuilder service and the audio engine never saw those writes, so the state reported by audioctl changed while the audio did not (confirmed on an APx515). Each learned value is now sent through the Windows audio API first, then the registry is written as before:
   - `Properties` / `FxProperties` → `IPolicyConfig::SetPropertyValue`.
@@ -26,7 +26,7 @@
 
 ---
 
-## v1.5.5.0 - [current]
+## v1.5.5.0
 ### GUI Themes
 - **Dark / Light / System theme system:** Added a theme selector in the GUI top bar that restyles the entire interface. Dark and Light use the `clam` ttk theme for full color control; System follows the native Windows theme.
   - Theming covers ttk widgets plus the classic widgets ttk cannot normally reach: the console text widget and its tags, native menus, and Toplevel dialogs.
